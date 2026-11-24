@@ -36,6 +36,12 @@ Format: symptom, cause, fix. Start with `/route status` and `/plugin`.
 - Cause: expected. A prompt that is only an acknowledgement ("ok", "yes do it", "continue", "oui", "vas-y") skips the classifier and the turn stays on the current model. `/route status` counts these as `skipped (continuation)`. A longer prompt such as "ok now redesign the auth flow" is classified as usual.
 - Fix: set `continuationSkip` to `false` to classify every prompt, or edit `continuationPhrases` to change the list. See [CONFIGURATION.md](CONFIGURATION.md#continuation-prompts).
 
+## No delegation hint on a lighter route
+
+- Cause in `task` mode, after the commit: the hint needs a confidence of at least `hintConfidence` (0.6 by default). Below it the model is kept with no note, logged `low-confidence` with the reason `confidence`. A run of prompts asking for the same hint gets it once: the following ones are logged with the reason `hint-repeat`. With `delegationHint` off no hint is ever attached.
+- Check: run `/route log` and look at the confidence and the reason of the entry.
+- Fix: lower `hintConfidence` to get the hint more often, or ask for a subagent explicitly.
+
 ## A hint appears but Claude does not delegate
 
 - Cause: the hint is a suggestion added to the prompt. The orchestrator skill ("When the router suggests delegation") decides: quick questions are answered inline, self-contained work is delegated.

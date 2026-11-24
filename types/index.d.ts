@@ -87,6 +87,9 @@ export type RouterDecision = {
  *   or `resumed` for `session-start` in a conversation that was not fresh).
  * - `hint`: kept, and a delegation note was attached to the prompt.
  * - `low-confidence`: kept, the classifier's confidence was below `switchConfidence`.
+ *   `reason` `hint` (`task` mode, committed): a lighter route from
+ *   `hintConfidence`, a delegation note was attached; `hint-repeat`: the
+ *   previous prompt got the same note, none attached (also on `kept`).
  * - `continuation`: an acknowledgement prompt skipped the classifier.
  * - `classifier-failed`: no step of the chain gave an answer (failed,
  *   declined, or the session chose to stay unrouted).
@@ -124,7 +127,7 @@ export type RouteLogEntry = {
   to?: string
   /** The main loop's context in tokens, when known (measured or estimated). */
   ctx?: number
-  /** Why: `context`, `window`, `confidence`, `same-model`, `resumed`, `committed`, `start-medium`, `hint` (on `vague`), or a `RerouteReason`. */
+  /** Why: `context`, `window`, `confidence`, `same-model`, `resumed`, `committed`, `start-medium`, `hint` (on `vague` and `low-confidence`), `hint-repeat`, or a `RerouteReason`. */
   reason?: string
   /** The classifier's task labels, when it gave any. */
   labels?: RouteLabels

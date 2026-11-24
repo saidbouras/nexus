@@ -887,7 +887,8 @@ describe('router: adaptive main loop at prompt.submit', () => {
     expect(lastDecision(w)).toMatchObject({ route: 'fast', difficulty: 'low', model: 'claude-opus-5-5', effort: 'high', action: 'hint', contextTokens: 150_000, suggested: 'claude-haiku-5-5' })
   })
 
-  test('low confidence keeps the model, no hint', async ($, on) => {
+  test('low confidence keeps the model, no hint', { options: { hintConfidence: 0.7 } }, async ($, on) => {
+    // 0.65 is below this hintConfidence: task mode hints a lighter route from hintConfidence up
     const w = world(on, two('fast/low', 0.65))
     w.usage.context = 5_000
     await turn($, 'Implement the feature', 't1')
@@ -1800,11 +1801,13 @@ describe('router: task mode, before the first commit', () => {
     expect(await statusText($)).toContain(`· committed ${SONNET}`)
     await promptTurn($, 'p3', 't3', OPUS, 5)
     expect(w.sent.at(-1)?.model).toBe(SONNET)
+    // general/low at 0.62, at hintConfidence or above: the Haiku hint, the model kept
+    expect(w.prompts[2]?.context?.[0]).toContain('NEXUS routes the subagent to claude-haiku-5-5')
     const log = taskLog(w)
     expect(log.map(e => [e.action, e.reason])).toEqual([
       ['switched', 'start-medium'],
       ['low-confidence', 'confidence'],
-      ['low-confidence', 'confidence'],
+      ['low-confidence', 'hint'],
     ])
     expect(log[0]).toMatchObject({ from: OPUS, to: SONNET, ctx: 0 })
     expect(log[0]?.committed).toBeUndefined()
@@ -1969,6 +1972,114 @@ describe('router: task mode, before the first commit', () => {
       expect(taskLog(w).map(e => [e.action, e.reason])).toEqual([['switched', undefined]])
     })
   }
+})
+
+describe('router: task mode, committed, the hint from hintConfidence', () => {
+  const SONNET = 'claude-sonnet-5-5'
+  const HAIKU = 'claude-haiku-5-5'
+  // p1 commits the Sonnet session (general/medium is Sonnet); the next prompts route as given.
+  const session = (on: On, ...next: ModelCompleteResult[]) => {
+    const w = world(on, { ...replies(labelled('general/medium'), ...next), session: { messages: [], model: SONNET }, store: {} })
+    w.usage.context = 5_000
+    return w
+  }
+  const prompts = async ($: Engine, n: number) => {
+    for (let k = 1; k <= n; k++) await promptTurn($, `p${k}`, `t${k}`, SONNET, 2 * k - 1)
+  }
+  const reasons = (w: ReturnType<typeof world>) => taskLog(w).slice(1).map(e => [e.action, e.reason])
+  // A route below minConfidence (0.6) falls back to general; a sure difficulty keeps general/low (Haiku).
+  const generalLow = (confidence: number) => haiku(JSON.stringify({ route: 'general', confidence, difficulty: 'low', difficultyConfidence: 0.9, specified: 'clear', specifiedConfidence: 0.9 }))
+
+  test('a Haiku route at 0.62: kept, the hint attached, logged low-confidence (hint)', async ($, on) => {
+    const w = session(on, labelled('fast/low', undefined, 0.62))
+    await prompts($, 2)
+    expect(w.sent).toEqual([
+      { model: SONNET, effort: 'medium' },
+      { model: SONNET, effort: 'medium' },
+    ])
+    expect(w.prompts[1]?.context).toEqual([
+      'NEXUS router: this prompt classified as fast/low (0.62). The session stays on claude-sonnet-5-5 to keep its 5k-token cache. ' +
+        'If this is a self-contained sub-task, delegate it to a subagent (orchestrator skill); NEXUS routes the subagent to claude-haiku-5-5.',
+    ])
+    expect(lastShown(w)).toMatchObject({ model: SONNET, action: 'hint', suggested: HAIKU })
+    expect(reasons(w)).toEqual([['low-confidence', 'hint']])
+    expect(taskLog(w).at(-1)).toMatchObject({ from: SONNET, to: HAIKU, confidence: 0.62 })
+  })
+
+  test('a Haiku route at 0.45: kept, no hint (low-confidence, confidence)', async ($, on) => {
+    const w = session(on, generalLow(0.45))
+    await prompts($, 2)
+    expect(w.sent.at(-1)).toEqual({ model: SONNET, effort: 'medium' })
+    expect(w.prompts[1]?.context).toBeUndefined()
+    expect(lastShown(w)).toMatchObject({ action: 'kept', suggested: HAIKU })
+    expect(reasons(w)).toEqual([['low-confidence', 'confidence']])
+  })
+
+  test('a Haiku route at 0.8: as before (hint, committed)', async ($, on) => {
+    const w = session(on, labelled('fast/low', undefined, 0.8))
+    await prompts($, 2)
+    expect(w.prompts[1]?.context?.[0]).toContain('NEXUS routes the subagent to claude-haiku-5-5')
+    expect(lastShown(w)).toMatchObject({ action: 'hint', suggested: HAIKU })
+    expect(reasons(w)).toEqual([['hint', 'committed']])
+  })
+
+  test('a run of prompts asking for the same hint shows it once', async ($, on) => {
+    const w = session(on, labelled('fast/low', undefined, 0.62))
+    await prompts($, 4)
+    expect(w.prompts.map(p => p.context !== undefined)).toEqual([false, true, false, false])
+    expect(reasons(w)).toEqual([
+      ['low-confidence', 'hint'],
+      ['low-confidence', 'hint-repeat'],
+      ['low-confidence', 'hint-repeat'],
+    ])
+  })
+
+  test('at switchConfidence or above a repeat is kept plainly too; a prompt routed elsewhere in between lets the next one hint', async ($, on) => {
+    const w = session(on, labelled('fast/low', undefined, 0.8), labelled('fast/low', undefined, 0.8), labelled('general/medium'), labelled('fast/low', undefined, 0.62))
+    await prompts($, 5)
+    expect(w.prompts.map(p => p.context !== undefined)).toEqual([false, true, false, false, true])
+    expect(reasons(w)).toEqual([
+      ['hint', 'committed'],
+      ['kept', 'hint-repeat'],
+      ['kept', 'same-model'],
+      ['low-confidence', 'hint'],
+    ])
+  })
+
+  test('a heavier route at 0.62: unchanged (low-confidence, no hint)', async ($, on) => {
+    const w = session(on, labelled('reasoning/high', undefined, 0.62))
+    await prompts($, 2)
+    expect(w.sent.at(-1)).toEqual({ model: SONNET, effort: 'medium' })
+    expect(w.prompts[1]?.context).toBeUndefined()
+    expect(reasons(w)).toEqual([['low-confidence', 'confidence']])
+  })
+
+  test('delegationHint off: no hint at 0.62 nor at 0.8', { options: { delegationHint: false } }, async ($, on) => {
+    const w = session(on, labelled('fast/low', undefined, 0.62), labelled('fast/low', undefined, 0.8))
+    await prompts($, 3)
+    expect(w.prompts.every(p => p.context === undefined)).toBe(true)
+    expect(reasons(w)).toEqual([
+      ['low-confidence', 'confidence'],
+      ['kept', 'committed'],
+    ])
+  })
+
+  test('hintConfidence above switchConfidence: the band is empty, 0.8 still hints', { options: { hintConfidence: 0.9 } }, async ($, on) => {
+    const w = session(on, labelled('fast/low', undefined, 0.62), labelled('fast/low', undefined, 0.8))
+    await prompts($, 3)
+    expect(w.prompts.map(p => p.context !== undefined)).toEqual([false, false, true])
+    expect(reasons(w)).toEqual([
+      ['low-confidence', 'confidence'],
+      ['hint', 'committed'],
+    ])
+  })
+
+  test('hintConfidence 0.5: a Haiku route at 0.55 hints', { options: { hintConfidence: 0.5 } }, async ($, on) => {
+    const w = session(on, generalLow(0.55))
+    await prompts($, 2)
+    expect(w.prompts[1]?.context?.[0]).toContain('NEXUS routes the subagent to claude-haiku-5-5')
+    expect(reasons(w)).toEqual([['low-confidence', 'hint']])
+  })
 })
 
 describe('router: the nexus:frontier subagent', () => {

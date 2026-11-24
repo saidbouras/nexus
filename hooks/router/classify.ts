@@ -508,6 +508,8 @@ export type RouterConfig = {
   timeoutMs: number
   /** adaptive/task: the minimum confidence to switch the main-loop model. */
   switchConfidence: number
+  /** task, committed: the minimum confidence for the delegation hint on a lighter route (below `switchConfidence`; decideTask). */
+  hintConfidence: number
   /** adaptive/task: the largest main-loop context (tokens) at which it may switch. */
   switchMaxContext: number
   /** adaptive/every-turn/task: attach a delegation note when a switch to a lighter model is held back. */
@@ -597,6 +599,7 @@ export function readConfig(options: Readonly<Record<string, unknown>>): RouterCo
     clearConfidence: num('clearConfidence', 0.5),
     timeoutMs: num('timeoutMs', 0),
     switchConfidence: num('switchConfidence', 0.75),
+    hintConfidence: num('hintConfidence', 0.6),
     switchMaxContext: num('switchMaxContext', 50_000),
     delegationHint: typeof options.delegationHint === 'boolean' ? options.delegationHint : true,
     contextWindows: parseContextWindows(options.contextWindows),

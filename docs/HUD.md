@@ -72,7 +72,7 @@ Before any activity the pane shows `standing by · no activity yet`.
 | `now` | The age of the decision (`now`, `12s ago`, `3m ago`). |
 | `◆◆◇◆…` | The last decisions, up to 12, oldest on the left, each in its model's color. A solid `◆` is a decision at 0.6 confidence or more, a hollow `◇` one below. The number of marks depends on the room left. |
 
-How `switchConfidence`, `switchMaxContext`, `minConfidence` and `clearConfidence` decide these outcomes: [Main-loop routing and the prompt cache](CONFIGURATION.md#main-loop-routing-and-the-prompt-cache).
+How `switchConfidence`, `hintConfidence`, `switchMaxContext`, `minConfidence` and `clearConfidence` decide these outcomes: [Main-loop routing and the prompt cache](CONFIGURATION.md#main-loop-routing-and-the-prompt-cache).
 
 On a narrow terminal the line drops its less important parts first (the difficulty, then the backend, the effort, the age, the loop and the context size), and keeps the category, the model and the `kept`, `hint` or `escalated` words. Subagent decisions, `session-start` decisions and pinned routes show no action word.
 

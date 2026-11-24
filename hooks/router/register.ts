@@ -17,7 +17,7 @@
 // nothing, and keeps the model or moves a heavy session down to the
 // `general/medium` model (decideVague); the first clear one goes through the adaptive
 // switch rule and commits whatever runs after it; once committed, a lighter
-// route keeps the model (the delegation hint), a heavier one switches while
+// route keeps the model (the delegation hint from `hintConfidence`), a heavier one switches while
 // the context is small and otherwise keeps it and attaches the escalation
 // directive (a `nexus:frontier` subagent, or the `consult` tool). A /clear, a
 // resume, a compaction or an idle gap past `cacheTtlMinutes` loses the cache
@@ -167,6 +167,8 @@ export type Router = {
   committed: string | undefined
   /** `task`: after an idle or compact re-route, the next clear prompt's switch is not held back by `switchMaxContext` (the cache is cold). */
   isCacheCold: boolean
+  /** `task`, committed: the delegation hint the last classified prompt got on a lighter route; undefined when it got none. */
+  lastHint: LastHint | undefined
   /** `$.clock.now()` of the main loop's last request; undefined before one (or after an idle re-route). */
   lastMainAt: number | undefined
   /** `nexus:frontier` spawn decisions, and the loops they started: never classified. */
@@ -175,6 +177,9 @@ export type Router = {
 }
 
 export type Pin = { route: RouteLabel; difficulty: RouteDifficulty }
+
+/** A committed-task delegation hint: the model kept and the one it suggested (decideTask, no hint twice in a row). */
+type LastHint = { current: string | undefined; suggested: string }
 
 /** A decision log entry's own fields; `record` adds the time, session, loop and action. */
 type LogFields = Partial<Omit<RouteLogEntry, 'at' | 'session' | 'loop' | 'action'>>
@@ -227,6 +232,7 @@ export function createRouter(options: PluginOptions): Router {
     options: options as Readonly<Record<string, unknown>>,
     committed: undefined,
     isCacheCold: false,
+    lastHint: undefined,
     lastMainAt: undefined,
     frontier: new WeakSet(),
     frontierLoops: new Set(),
@@ -483,6 +489,8 @@ type MainInput = Before & {
   atPrompt: boolean
   /** The switch rule's settings when not the router's own (task: `switchMaxContext` lifted on a cold cache). */
   switchCfg?: SwitchInput['cfg']
+  /** task, committed: the previous prompt's delegation hint, if it got one (not repeated). */
+  lastHint?: LastHint
 }
 
 /**
@@ -500,7 +508,7 @@ type MainInput = Before & {
  *   `unknown-context`. A kept route that needs no size (low confidence, the
  *   same model) never waits.
  */
-type MainOutcome = { pending: Pending; hint?: string }
+type MainOutcome = { pending: Pending; hint?: string; hinted?: LastHint }
 
 /** What a kept main-loop decision shows: the model kept (and its effort when the loop's last decision set it), the routed one as suggested. */
 function keptShown(i: MainInput, action: RouteAction): Partial<Shown> {
@@ -569,9 +577,13 @@ function decideMain(r: Router, i: MainInput): MainOutcome | 'defer' {
  *   guard kept); whatever runs after it is committed when its turn starts
  *   (`commitTo`), the entry and the decision marked `committed`.
  * - Committed: `specified` blocks nothing (a follow-up is vague on its own);
- *   the same model applies (its
- *   effort); a route not heavier (by tier) keeps, with the delegation hint;
- *   a heavier one below `switchConfidence` keeps (`low-confidence`); a heavier
+ *   the same model applies (its effort); a route not heavier (by tier)
+ *   keeps, with the delegation hint at `switchConfidence` or more
+ *   (`hint`, `committed`) and from `hintConfidence` below it
+ *   (`low-confidence`, `hint`), but not when the previous prompt got the
+ *   same hint (`hint-repeat`); under both thresholds it keeps plainly
+ *   (`low-confidence`, `confidence`). A heavier one
+ *   below `switchConfidence` keeps (`low-confidence`); a heavier
  *   one switches and re-commits while the context is known, ≤
  *   `switchMaxContext` and fits the target's window, else it keeps the model
  *   and attaches the escalation directive (`escalated`), or keeps plainly
@@ -600,14 +612,22 @@ function decideTask(r: Router, i: MainInput): MainOutcome | 'defer' {
   if (currentModel !== undefined && d.model === currentModel) {
     return { pending: { decision: d, apply: true, shown: { action: 'kept', ...(ctx ? { contextTokens: ctx.tokens } : {}) }, log: { action: 'kept', fields: { ...fields, reason: 'same-model' } } } }
   }
-  if (d.confidence < cfg.switchConfidence) return keep('kept', { action: 'low-confidence', fields: { ...fields, reason: 'confidence' } })
-  if (!isHeavier(d.model, currentModel)) {
+  const isSure = d.confidence >= cfg.switchConfidence
+  if (!isHeavier(d.model, currentModel) && (isSure || d.confidence >= cfg.hintConfidence)) {
     // Lighter (or no known tier): the commitment holds; a subagent may still take the routed model.
-    const isHint = atPrompt && cfg.delegationHint
-    const out = keep(isHint ? 'hint' : 'kept', { action: isHint ? 'hint' : 'kept', fields: { ...fields, reason: 'committed' } })
-    if (!isHint) return out
-    return { ...out, hint: delegationHint({ route: d.route, difficulty: d.difficulty, confidence: d.confidence, current: currentModel, suggested: d.model, contextTokens: ctx?.tokens ?? 0, reason: 'context' }) }
+    const keptAs: RouteLogAction = isSure ? 'kept' : 'low-confidence'
+    if (!atPrompt || !cfg.delegationHint) return keep('kept', { action: keptAs, fields: { ...fields, reason: isSure ? 'committed' : 'confidence' } })
+    // The previous prompt got this very hint: once is enough.
+    // A run of prompts that would get the same hint shows it once: the repeat keeps lastHint.
+    if (i.lastHint?.suggested === d.model && i.lastHint.current === currentModel) return { ...keep('kept', { action: keptAs, fields: { ...fields, reason: 'hint-repeat' } }), hinted: i.lastHint }
+    const out = keep('hint', { action: isSure ? 'hint' : 'low-confidence', fields: { ...fields, reason: isSure ? 'committed' : 'hint' } })
+    return {
+      ...out,
+      hint: delegationHint({ route: d.route, difficulty: d.difficulty, confidence: d.confidence, current: currentModel, suggested: d.model, contextTokens: ctx?.tokens ?? 0, reason: 'context' }),
+      hinted: { current: currentModel, suggested: d.model },
+    }
   }
+  if (!isSure) return keep('kept', { action: 'low-confidence', fields: { ...fields, reason: 'confidence' } })
   const fits = ctx !== undefined && ctx.tokens <= windowFor(d.model, cfg)
   if (fits && ctx.tokens <= cfg.switchMaxContext) {
     return {
@@ -693,6 +713,7 @@ function commit(r: Router, pending: Pending): void {
 async function reroute($: EngineInterface, r: Router, reason: RerouteReason): Promise<void> {
   const was = r.committed
   r.committed = undefined
+  r.lastHint = undefined
   if (reason === 'idle' || reason === 'compact') r.isCacheCold = true
   if (was !== undefined && r.cfg.routeMainLoop === 'task') {
     await record($, r, 'main', 'rerouted', { reason, from: was === UNKNOWN_MODEL ? r.mainModel : was, ctx: r.contextKnown ? r.contextTokens : undefined })
@@ -757,6 +778,9 @@ async function routerPrompt($: EngineInterface, r: Router, e: PromptSubmitIn): P
   if (mode === 'session-start' && (r.mainDecision || r.mainHeld)) return undefined
   if (!(await read($, isEnabled))) return undefined
   if (mode === 'task') await checkIdle($, r)
+  // A hint is not repeated while the prompts keep asking for it; any other outcome clears it.
+  const lastHint = r.lastHint
+  r.lastHint = undefined
   const previous = r.byLoop.get('main')
   if (r.cfg.continuationSkip && isContinuation(e.text, r.cfg.continuationPhrases)) {
     r.skipped++
@@ -772,12 +796,13 @@ async function routerPrompt($: EngineInterface, r: Router, e: PromptSubmitIn): P
     return undefined
   }
   const ctx = await readContext($, r)
-  const out = decideMain(r, { decision: d, mode, currentModel, previous, ctx, atPrompt: true })
+  const out = decideMain(r, { decision: d, mode, currentModel, previous, ctx, atPrompt: true, lastHint })
   if (out === 'defer') {
     r.pending = { decision: d, apply: false, shown: {}, defer: { currentModel, previous } }
     return undefined
   }
   r.pending = out.pending
+  r.lastHint = out.hinted
   return out.hint
 }
 
@@ -1025,6 +1050,7 @@ function forget(r: Router, reason: string): void {
   r.consent.reset()
   r.committed = undefined
   r.isCacheCold = false
+  r.lastHint = undefined
   r.lastMainAt = undefined
   r.frontierLoops.clear()
 }

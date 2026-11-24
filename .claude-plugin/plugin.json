@@ -61,8 +61,14 @@
     "switchConfidence": {
       "type": "number",
       "title": "Switch confidence",
-      "description": "adaptive and task: the minimum classifier confidence to switch the main-loop model; below it the model is kept (and a hint may be attached in adaptive).",
+      "description": "adaptive and task: the minimum classifier confidence to switch the main-loop model; below it the model is kept (and a hint may be attached: in adaptive, or in task from Hint confidence on a lighter route).",
       "default": 0.75
+    },
+    "hintConfidence": {
+      "type": "number",
+      "title": "Hint confidence",
+      "description": "task, once committed: the minimum classifier confidence for the delegation hint when the route is lighter than the committed model (a route at Switch confidence or above gets it whatever this value). The model is kept either way. The same hint is not attached to two prompts in a row.",
+      "default": 0.6
     },
     "switchMaxContext": {
       "type": "number",
