@@ -500,7 +500,10 @@ export type RouterConfig = {
   jevApiKeyEnv: string
   haikuModel: string
   localModel: string
+  /** Below it the route falls back to `general` and the difficulty to `medium` (applyConfidence). */
   minConfidence: number
+  /** task: the minimum `specified=clear` probability for a prompt to count as clear (isClearPrompt). */
+  clearConfidence: number
   /** 0: each step's own default (DEFAULT_TIMEOUT_MS). */
   timeoutMs: number
   /** adaptive/task: the minimum confidence to switch the main-loop model. */
@@ -591,6 +594,7 @@ export function readConfig(options: Readonly<Record<string, unknown>>): RouterCo
     haikuModel: str('haikuModel', PROFILE_HAIKU[profile]),
     localModel: str('localModel', 'qwen3.6:35b-a3b'),
     minConfidence: num('minConfidence', 0.6),
+    clearConfidence: num('clearConfidence', 0.5),
     timeoutMs: num('timeoutMs', 0),
     switchConfidence: num('switchConfidence', 0.75),
     switchMaxContext: num('switchMaxContext', 50_000),

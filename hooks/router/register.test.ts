@@ -1515,6 +1515,26 @@ describe('router: task mode (pure)', () => {
     expect(isClearPrompt({ scope: 'local' }, 0.6)).toBe(true)
   })
 
+  test('isClearPrompt takes clearConfidence (0.5 by default), not minConfidence', () => {
+    const { clearConfidence } = readConfig({})
+    expect(clearConfidence).toBe(0.5)
+    // the real case: specified=clear at 0.56 was vague under minConfidence 0.6
+    expect(isClearPrompt({ specified: 'clear', specifiedConfidence: 0.56 }, clearConfidence)).toBe(true)
+    expect(isClearPrompt({ specified: 'clear', specifiedConfidence: 0.5 }, clearConfidence)).toBe(true)
+    expect(isClearPrompt({ specified: 'clear', specifiedConfidence: 0.49 }, clearConfidence)).toBe(false)
+    expect(isClearPrompt({ specified: 'vague', specifiedConfidence: 0.57 }, clearConfidence)).toBe(false)
+    expect(isClearPrompt({ specified: 'clear', specifiedConfidence: 0.56 }, readConfig({ clearConfidence: 0.6 }).clearConfidence)).toBe(false)
+  })
+
+  test('the hint on a vague prompt names no cache: the session runs on its model until a prompt states its task', () => {
+    const text = delegationHint({ route: 'general', difficulty: 'low', confidence: 0.62, current: 'claude-sonnet-5-5', suggested: 'claude-haiku-5-5', contextTokens: 0, reason: 'vague' })
+    expect(text).toBe(
+      'NEXUS router: this prompt classified as general/low (0.62). The session runs on claude-sonnet-5-5 until a prompt states its task. ' +
+        'If this is a self-contained sub-task, delegate it to a subagent (orchestrator skill); NEXUS routes the subagent to claude-haiku-5-5.',
+    )
+    expect(text).not.toContain('cache')
+  })
+
   test('escalateConfigOf: the parsed settings and the frontier model', () => {
     expect(escalateConfigOf(createRouter({} as never))).toEqual({ escalation: true, consultMax: 5, frontierModel: 'claude-opus-5-5', decisionLog: true })
     expect(escalateConfigOf(createRouter({ profile: 'databricks', escalation: false, consultMax: 0 } as never))).toEqual({ escalation: false, consultMax: 0, frontierModel: DB_OPUS, decisionLog: true })
@@ -1747,6 +1767,208 @@ describe('router: task mode (the default)', () => {
     const { text } = (await $.command.run(command('status'))) as { text: string }
     expect(text).toContain('· not committed')
   })
+})
+
+// ---------- task mode: before the first commit (1.0.x) ----------
+
+describe('router: task mode, before the first commit', () => {
+  const OPUS = 'claude-opus-5-5'
+  const SONNET = 'claude-sonnet-5-5'
+  const HAIKU = 'claude-haiku-5-5'
+  const vague = (p: number) => ({ specified: 'vague', specifiedConfidence: p })
+  const clear = (p: number) => ({ specified: 'clear', specifiedConfidence: p })
+  const statusText = async ($: Engine) => ((await $.command.run(command('status'))) as { text: string }).text
+
+  test('the real case: an Opus session moves down to Sonnet on its first vague prompt, then commits on the next clear one', async ($, on) => {
+    const w = world(on, {
+      ...replies(labelled('coding/medium', vague(0.57), 0.46), labelled('general/medium', clear(0.56), 0.52), labelled('general/low', vague(0.7), 0.62)),
+      session: { messages: [], model: OPUS },
+      store: {},
+    })
+    w.usage.context = 20_000
+    await promptTurn($, 'p1', 't1', OPUS, 1)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(lastShown(w)).toMatchObject({ model: SONNET, effort: 'medium', action: 'switched', contextTokens: 0 })
+    expect(lastShown(w)?.committed).toBeUndefined()
+    // routed to Sonnet itself: nothing lighter to suggest
+    expect(w.prompts[0]?.context).toBeUndefined()
+    expect(await statusText($)).toContain('· not committed')
+    // specified=clear at 0.56 is clear now (clearConfidence 0.5): the model that runs is committed
+    await promptTurn($, 'p2', 't2', OPUS, 3)
+    expect(w.sent.at(-1)?.model).toBe(SONNET)
+    expect(lastShown(w)).toMatchObject({ committed: true })
+    expect(await statusText($)).toContain(`· committed ${SONNET}`)
+    await promptTurn($, 'p3', 't3', OPUS, 5)
+    expect(w.sent.at(-1)?.model).toBe(SONNET)
+    const log = taskLog(w)
+    expect(log.map(e => [e.action, e.reason])).toEqual([
+      ['switched', 'start-medium'],
+      ['low-confidence', 'confidence'],
+      ['low-confidence', 'confidence'],
+    ])
+    expect(log[0]).toMatchObject({ from: OPUS, to: SONNET, ctx: 0 })
+    expect(log[0]?.committed).toBeUndefined()
+    expect(log[1]).toMatchObject({ committed: true })
+  })
+
+  test('the move-down takes the general/medium cell, effort included, not the routed one', async ($, on) => {
+    const w = world(on, { ...replies(labelled('coding/medium', vague(0.8), 0.9)), session: { messages: [], model: OPUS }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 1)
+    // coding/medium is Sonnet at effort high; the move-down is general/medium's Sonnet at medium
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', reason: 'start-medium', route: 'coding', difficulty: 'medium', to: SONNET }])
+  })
+
+  test('a vague prompt routed lighter on a Sonnet session: kept, the hint attached, logged vague (hint)', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/low', vague(0.7), 0.62)), session: { messages: [], model: SONNET }, store: {} })
+    await promptTurn($, 'p1', 't1', SONNET, 1)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(w.prompts[0]?.context).toEqual([
+      'NEXUS router: this prompt classified as general/low (0.62). The session runs on claude-sonnet-5-5 until a prompt states its task. ' +
+        'If this is a self-contained sub-task, delegate it to a subagent (orchestrator skill); NEXUS routes the subagent to claude-haiku-5-5.',
+    ])
+    expect(lastShown(w)).toMatchObject({ model: SONNET, action: 'vague', suggested: HAIKU })
+    expect(lastShown(w)?.committed).toBeUndefined()
+    expect(taskLog(w)).toMatchObject([{ action: 'vague', reason: 'hint', from: SONNET, to: HAIKU }])
+  })
+
+  test('a vague prompt routed to Haiku on an Opus session: moved down to Sonnet, the hint rides along', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/low', vague(0.7), 0.62)), session: { messages: [], model: OPUS }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 1)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(w.prompts[0]?.context?.[0]).toContain('The session runs on claude-sonnet-5-5 until a prompt states its task')
+    expect(w.prompts[0]?.context?.[0]).toContain('NEXUS routes the subagent to claude-haiku-5-5')
+    expect(lastShown(w)).toMatchObject({ model: SONNET, action: 'switched' })
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', reason: 'start-medium', from: OPUS, to: SONNET }])
+  })
+
+  test('specified=clear at 0.56 commits; with clearConfidence 0.6 it is vague again (moved down, not committed)', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium', clear(0.56), 0.9)), session: { messages: [], model: OPUS }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 1)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(lastShown(w)).toMatchObject({ action: 'switched', committed: true })
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', committed: true }])
+    expect(taskLog(w)[0]?.reason).toBeUndefined()
+  })
+
+  test('clearConfidence 0.6: specified=clear at 0.56 is vague', { options: { clearConfidence: 0.6 } }, async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium', clear(0.56), 0.9)), session: { messages: [], model: OPUS }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 1)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(lastShown(w)?.committed).toBeUndefined()
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', reason: 'start-medium' }])
+  })
+
+  test('a vague prompt routed to Opus on an Opus session: unchanged (vague, no hint)', async ($, on) => {
+    const w = world(on, { ...replies(labelled('coding/high', vague(0.8), 0.9)), session: { messages: [], model: OPUS }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 1)
+    expect(w.sent).toEqual([{ model: OPUS, effort: 'medium' }])
+    expect(w.prompts[0]?.context).toBeUndefined()
+    expect(lastShown(w)).toMatchObject({ model: OPUS, action: 'vague' })
+    expect(taskLog(w).map(e => [e.action, e.reason])).toEqual([['vague', undefined]])
+  })
+
+  test('a vague prompt on a Haiku session routed heavier: unchanged (no move up, no hint)', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium', vague(0.8), 0.9)), session: { messages: [], model: HAIKU }, store: {} })
+    await promptTurn($, 'p1', 't1', HAIKU, 1)
+    expect(w.sent).toEqual([{ model: HAIKU, effort: 'medium' }])
+    expect(w.prompts[0]?.context).toBeUndefined()
+    expect(taskLog(w).map(e => e.action)).toEqual(['vague'])
+  })
+
+  test('an Opus session past switchMaxContext, cache warm: no move-down (the prompt counts as clear: kept with the hint, committed)', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium', vague(0.8), 0.9)), session: { messages: UNDER_WAY, tokens: 150_000, model: OPUS }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 40)
+    expect(w.sent).toEqual([{ model: OPUS, effort: 'medium' }])
+    expect(taskLog(w)).toMatchObject([{ action: 'hint', reason: 'context', committed: true }])
+  })
+
+  test('an Opus session under way within switchMaxContext moves down; one past Sonnet\'s window does not', { options: { contextWindows: '{"sonnet":20000}' } }, async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium', vague(0.8), 0.9)), session: { messages: UNDER_WAY, tokens: 30_000, model: OPUS }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 40)
+    expect(w.sent).toEqual([{ model: OPUS, effort: 'medium' }])
+    expect(taskLog(w)).toMatchObject([{ action: 'vague', ctx: 30_000 }])
+  })
+
+  test('an Opus session under way at 30k moves down', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium', vague(0.8), 0.9)), session: { messages: UNDER_WAY, tokens: 30_000, model: OPUS }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 40)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', reason: 'start-medium', ctx: 30_000 }])
+  })
+
+  test('delegationHint off: no hint on a vague prompt; the move-down still applies', { options: { delegationHint: false } }, async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/low', vague(0.7), 0.62)), session: { messages: [], model: SONNET }, store: {} })
+    await promptTurn($, 'p1', 't1', SONNET, 1)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(w.prompts[0]?.context).toBeUndefined()
+    expect(taskLog(w).map(e => [e.action, e.reason])).toEqual([['vague', undefined]])
+  })
+
+  test('delegationHint off on an Opus session: moved down, no hint', { options: { delegationHint: false } }, async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/low', vague(0.7), 0.62)), session: { messages: [], model: OPUS }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 1)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(w.prompts[0]?.context).toBeUndefined()
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', reason: 'start-medium' }])
+  })
+
+  test('after a move-down, a clear prompt goes through the switch rule and commits', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium', vague(0.8), 0.9), labelled('coding/high')), session: { messages: [], model: OPUS }, store: {} })
+    w.usage.context = 10_000
+    await promptTurn($, 'p1', 't1', OPUS, 1)
+    await promptTurn($, 'p2', 't2', OPUS, 3)
+    expect(w.sent).toEqual([
+      { model: SONNET, effort: 'medium' },
+      { model: OPUS, effort: 'high' },
+    ])
+    expect(lastShown(w)).toMatchObject({ action: 'switched', committed: true, contextTokens: 10_000 })
+    expect(taskLog(w).map(e => [e.action, e.reason, e.committed])).toEqual([
+      ['switched', 'start-medium', undefined],
+      ['switched', undefined, true],
+    ])
+    expect(await statusText($)).toContain(`· committed ${OPUS}`)
+  })
+
+  test('the context unknown at the prompt: the move-down waits for the first request (one message: fresh, it moves)', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium', vague(0.8), 0.9)), session: { model: OPUS }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 1)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', reason: 'start-medium', ctx: 0 }])
+  })
+
+  test('the session model unknown at the prompt: the move-down waits for the first request, which names it', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium', vague(0.8), 0.9)), session: { messages: [] }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 1)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(lastShown(w)).toMatchObject({ model: SONNET, action: 'switched' })
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', reason: 'start-medium', from: OPUS, to: SONNET }])
+  })
+
+  test('the session model unknown at the prompt, Sonnet at the request: kept (vague)', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium', vague(0.8), 0.9)), session: { messages: [] }, store: {} })
+    await promptTurn($, 'p1', 't1', SONNET, 1)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(lastShown(w)).toMatchObject({ model: SONNET, action: 'vague' })
+    expect(taskLog(w).map(e => e.action)).toEqual(['vague'])
+  })
+
+  test('the context unknown at the prompt and at the request: kept (unknown-context)', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium', vague(0.8), 0.9)), session: { model: OPUS }, store: {} })
+    await promptTurn($, 'p1', 't1', OPUS, 40)
+    expect(w.sent).toEqual([{ model: OPUS, effort: 'medium' }])
+    expect(lastShown(w)).toMatchObject({ model: OPUS, action: 'vague' })
+    expect(taskLog(w).map(e => e.action)).toEqual(['unknown-context'])
+  })
+
+  for (const mode of ['adaptive', 'every-turn', 'session-start'] as const) {
+    test(`${mode}: a vague label changes nothing (no move-down: the routed model applies)`, { options: { routeMainLoop: mode } }, async ($, on) => {
+      const w = world(on, { ...replies(labelled('general/low', vague(0.8), 0.9)), session: { messages: [], model: OPUS }, store: {} })
+      await promptTurn($, 'p1', 't1', OPUS, 1)
+      expect(w.sent).toEqual([{ model: HAIKU, effort: 'medium' }])
+      expect(taskLog(w).map(e => [e.action, e.reason])).toEqual([['switched', undefined]])
+    })
+  }
 })
 
 describe('router: the nexus:frontier subagent', () => {

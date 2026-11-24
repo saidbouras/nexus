@@ -13,8 +13,9 @@
 // the target's window; decideSwitch); otherwise it keeps the model and its
 // cache, and may attach a hidden note suggesting a subagent, which the router
 // puts on the routed model (delegationHint). `task` (the default since 0.7.0)
-// routes per task, not per prompt (decideTask): a vague prompt keeps the
-// model and commits nothing; the first clear one goes through the adaptive
+// routes per task, not per prompt (decideTask): a vague prompt commits
+// nothing, and keeps the model or moves a heavy session down to the
+// `general/medium` model (decideVague); the first clear one goes through the adaptive
 // switch rule and commits whatever runs after it; once committed, a lighter
 // route keeps the model (the delegation hint), a heavier one switches while
 // the context is small and otherwise keeps it and attaches the escalation
@@ -292,17 +293,21 @@ export type HintInput = {
   /** The routed model the switch was held back from. */
   suggested: string
   contextTokens: number
-  reason: Exclude<KeepReason, 'confidence'>
+  /** `vague` (`task` mode): the prompt states no task yet, so nothing is committed; the text names no cache. */
+  reason: Exclude<KeepReason, 'confidence'> | 'vague'
 }
 
 /** The one hidden line attached to a prompt whose switch was held back. Model names and a size only. */
 export function delegationHint(i: HintInput): string {
   const current = i.current ?? 'its current model'
   const ctx = formatTokens(i.contextTokens)
-  const why = i.reason === 'window' ? `because its ${ctx}-token context does not fit ${i.suggested}'s window` : `to keep its ${ctx}-token cache`
+  const stays =
+    i.reason === 'vague'
+      ? `The session runs on ${current} until a prompt states its task. `
+      : `The session stays on ${current} ${i.reason === 'window' ? `because its ${ctx}-token context does not fit ${i.suggested}'s window` : `to keep its ${ctx}-token cache`}. `
   return (
     `NEXUS router: this prompt classified as ${cellName(i.route, i.difficulty)} (${i.confidence.toFixed(2)}). ` +
-    `The session stays on ${current} ${why}. ` +
+    stays +
     `If this is a self-contained sub-task, delegate it to a subagent (orchestrator skill); NEXUS routes the subagent to ${i.suggested}.`
   )
 }
@@ -337,15 +342,15 @@ export function escalationDirective(i: DirectiveInput): string {
 
 /**
  * `task` mode: whether a prompt specifies a task. `specified=clear` at
- * `minConfidence` or more (a missing confidence counts as sure), or code
+ * `clearConfidence` or more (a missing confidence counts as sure), or code
  * evidence (`snippet`, `traceback`). Without labels, or with no `specified`
  * label at all, every classified prompt counts as clear.
  */
-export function isClearPrompt(labels: RouteLabels | undefined, minConfidence: number): boolean {
+export function isClearPrompt(labels: RouteLabels | undefined, clearConfidence: number): boolean {
   if (labels === undefined) return true
   if (labels.evidence === 'snippet' || labels.evidence === 'traceback') return true
   if (labels.specified === undefined) return true
-  return labels.specified === 'clear' && (labels.specifiedConfidence ?? 1) >= minConfidence
+  return labels.specified === 'clear' && (labels.specifiedConfidence ?? 1) >= clearConfidence
 }
 
 function pinDecision(r: Router, pin: Pin): Decision {
@@ -553,11 +558,13 @@ function decideMain(r: Router, i: MainInput): MainOutcome | 'defer' {
 /**
  * The `task` mode's decision for one classified prompt (design 0.7.0 §2).
  *
- * - Not committed: a vague prompt (isClearPrompt) keeps the model, logged
- *   `vague`, nothing committed, but only while the conversation is young
- *   (context within `switchMaxContext`): a larger one has its task already
- *   and its follow-ups are not self-contained (Jev reads each prompt alone,
- *   so it calls them vague), so they count as clear. A clear one goes through the adaptive rule
+ * - Not committed: a vague prompt (isClearPrompt, `clearConfidence`)
+ *   commits nothing (decideVague: it may move a heavy session down to the
+ *   `general/medium` model, or attach the delegation hint), but only while
+ *   the conversation is young (context within `switchMaxContext`): a larger
+ *   one has its task already and its follow-ups are not self-contained (Jev
+ *   reads each prompt alone, so it calls them vague), so they count as
+ *   clear. A clear one goes through the adaptive rule
  *   (`switchMaxContext` lifted after an idle or compact re-route, the window
  *   guard kept); whatever runs after it is committed when its turn starts
  *   (`commitTo`), the entry and the decision marked `committed`.
@@ -575,11 +582,11 @@ function decideTask(r: Router, i: MainInput): MainOutcome | 'defer' {
   const cfg = r.cfg
   const fields = fieldsOf(d, currentModel, ctx)
   // A conversation past `switchMaxContext` has its task: its follow-ups read as vague to a classifier that sees one prompt.
-  const isClear = isClearPrompt(d.labels, cfg.minConfidence) || (ctx !== undefined && ctx.tokens > cfg.switchMaxContext)
+  const isClear = isClearPrompt(d.labels, cfg.clearConfidence) || (ctx !== undefined && ctx.tokens > cfg.switchMaxContext)
   const keep = (action: RouteAction, log: LogNote): MainOutcome => ({ pending: { decision: d, apply: false, shown: keptShown(i, action), log } })
 
   if (r.committed === undefined) {
-    if (!isClear) return keep('vague', { action: 'vague', fields })
+    if (!isClear) return decideVague(r, i, fields)
     const switchCfg = r.isCacheCold ? { ...cfg, switchMaxContext: Number.POSITIVE_INFINITY } : cfg
     const out = decideMain(r, { ...i, mode: 'adaptive', switchCfg })
     if (out === 'defer') return out
@@ -619,6 +626,55 @@ function decideTask(r: Router, i: MainInput): MainOutcome | 'defer' {
     ...keep('escalated', { action: 'escalated', fields: { ...fields, reason } }),
     hint: escalationDirective({ route: d.route, difficulty: d.difficulty, confidence: d.confidence, current: currentModel, contextTokens: ctx?.tokens, hasConsult: cfg.consultMax > 0 }),
   }
+}
+
+/**
+ * `task`, not committed, a vague prompt (decideTask): nothing is committed,
+ * the next clear prompt still decides. Two things may happen first:
+ *
+ * - The move-down (`switched`, `start-medium`): a session on a model heavier
+ *   than the `general/medium` cell's (Sonnet by default) moves to that cell,
+ *   its effort included, when the routed model is not heavier than it and
+ *   the context is known, within `switchMaxContext` (lifted on a cold cache)
+ *   and within that model's window. No confidence is asked: the move is to
+ *   the safe default, not to the routed cell. An unknown context, or an
+ *   unknown model (the session's first request names it), defers at the
+ *   prompt; a context still unknown at the request keeps (`unknown-context`).
+ * - The delegation hint (`delegationHint` on, at the prompt only): when the
+ *   routed model is lighter than the one that runs after the decision. With
+ *   the model kept it is logged `vague` (`hint`); a move-down keeps its
+ *   `start-medium` and the hint rides along.
+ *
+ * Otherwise the model is kept, logged `vague`.
+ */
+function decideVague(r: Router, i: MainInput, fields: LogFields): MainOutcome | 'defer' {
+  const { decision: d, currentModel, ctx, atPrompt } = i
+  const cfg = r.cfg
+  const medium = routeFor(r.routes, 'general', 'medium')
+  const fitsMedium = !isHeavier(d.model, medium.model)
+  // The model before the first request is unknown when the engine names none: that request names it.
+  if (atPrompt && currentModel === undefined && fitsMedium) return 'defer'
+  const canMove = currentModel !== undefined && isHeavier(currentModel, medium.model) && fitsMedium
+  if (canMove && ctx === undefined) {
+    if (atPrompt) return 'defer'
+    return { pending: { decision: d, apply: false, shown: keptShown(i, 'vague'), log: { action: 'unknown-context', fields } } }
+  }
+  const maxContext = r.isCacheCold ? Number.POSITIVE_INFINITY : cfg.switchMaxContext
+  const moved = canMove && ctx !== undefined && ctx.tokens <= maxContext && ctx.tokens <= windowFor(medium.model, cfg) ? ctx : undefined
+  const runs = moved ? medium.model : currentModel
+  const hint =
+    atPrompt && cfg.delegationHint && runs !== undefined && isHeavier(runs, d.model)
+      ? delegationHint({ route: d.route, difficulty: d.difficulty, confidence: d.confidence, current: runs, suggested: d.model, contextTokens: ctx?.tokens ?? 0, reason: 'vague' })
+      : undefined
+  const pending: Pending = moved
+    ? {
+        decision: { ...d, model: medium.model, effort: medium.effort },
+        apply: true,
+        shown: { action: 'switched', contextTokens: moved.tokens },
+        log: { action: 'switched', fields: { ...fields, to: medium.model, reason: 'start-medium' } },
+      }
+    : { decision: d, apply: false, shown: keptShown(i, 'vague'), log: { action: 'vague', fields: hint ? { ...fields, reason: 'hint' } : fields } }
+  return hint ? { pending, hint } : { pending }
 }
 
 /** Takes a pending decision's commitment (`task`), once its turn starts. */
