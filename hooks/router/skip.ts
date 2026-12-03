@@ -16,6 +16,11 @@ export const DEFAULT_CONTINUATIONS: readonly string[] = Object.freeze(
       'ok', 'okay', 'k', 'yes', 'y', 'yep', 'yeah', 'sure', 'go', 'go on', 'go ahead', 'continue', 'proceed', 'next',
       'do it', 'yes do it', 'yes please', 'please do', 'sounds good', 'looks good', 'lgtm', 'perfect', 'great', 'thanks', 'thank you',
       'oui', 'ouais', "d'accord", 'dac', 'merci', 'vas-y', 'vas y', 'continue', 'parfait', "c'est bon", 'fais-le', 'oui vas-y',
+      // Variants and the typos seen in real sessions ("yes vasi").
+      'vasi', 'vas-i', 'vazy', 'vas-z-y', 'allez', 'allons-y', 'yes vas-y', 'yes vasi', 'yes vas y', 'go vas-y', 'go vasi', 'oui vasi', 'oui vazy',
+      'oui vas y', 'ok vas-y', 'ok vasi', 'ok go', 'yes go', 'yes go ahead', 'go for it', 'yes continue', 'oui continue', 'ok continue', 'ok merci',
+      'ok thanks', 'thx', 'ty', 'yup', 'oui merci', 'ok d\'accord', 'ok dac', 'ok parfait', 'nickel', 'top', 'impec', 'très bien', 'tres bien', 'ca marche', 'ça marche',
+      'vas-y continue',
     ]),
   ),
 )
@@ -41,10 +46,35 @@ export function parsePhrases(raw: unknown): readonly string[] {
   return out.length > 0 ? out : DEFAULT_CONTINUATIONS
 }
 
+/** Whether `a` and `b` differ by one insertion, deletion, substitution or adjacent swap. */
+export function withinOneEdit(a: string, b: string): boolean {
+  if (a === b) return true
+  if (Math.abs(a.length - b.length) > 1) return false
+  let i = 0
+  while (i < a.length && i < b.length && a[i] === b[i]) i++
+  const x = a.slice(i)
+  const y = b.slice(i)
+  if (x.length === y.length) return x.slice(1) === y.slice(1) || (x.length >= 2 && x[0] === y[1] && x[1] === y[0] && x.slice(2) === y.slice(2))
+  return x.length > y.length ? x.slice(1) === y : y.slice(1) === x
+}
+
+/** A word can only be fuzzy-matched from this length: "fix"/"six" and short real asks never qualify. */
+export const FUZZY_MIN_CHARS = 5
+/** A fuzzy prompt has at most this many words. */
+export const FUZZY_MAX_WORDS = 2
+
+// One word: exact single-word phrase, or (5+ letters) one edit from a 5+ letter single-word phrase.
+function wordMatches(word: string, singles: readonly string[]): boolean {
+  if (singles.includes(word)) return true
+  if (word.length < FUZZY_MIN_CHARS || !/^\p{L}+$/u.test(word)) return false
+  return singles.some(p => p.length >= FUZZY_MIN_CHARS && withinOneEdit(word, p))
+}
+
 /**
  * Whether the whole prompt is a continuation: its normalised text (40
  * characters at most) is one phrase, or two joined by a comma or a space
- * ("ok, continue", "oui merci"). Never a substring match, so "ok now redesign
+ * ("ok, continue", "oui merci"), or up to two words each exact or one typo
+ * away from a 5+ letter phrase ("contniue"). Never a substring match, so "ok now redesign
  * the auth flow" is not one.
  */
 export function isContinuation(text: string, phrases: readonly string[]): boolean {
@@ -58,5 +88,9 @@ export function isContinuation(text: string, phrases: readonly string[]): boolea
     const at = m.index ?? 0
     if (set.has(normalise(t.slice(0, at))) && set.has(normalise(t.slice(at + m[0].length)))) return true
   }
-  return false
+  // Typos: at most two words, each a known word or one edit from a long one ("contniue", "perfet").
+  const words = t.split(JOIN)
+  if (words.length > FUZZY_MAX_WORDS) return false
+  const singles = phrases.filter(p => !/[\s,]/.test(p))
+  return words.every(w => wordMatches(w, singles))
 }
