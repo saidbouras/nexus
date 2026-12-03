@@ -5,6 +5,7 @@ import type { ModelCompleteInput, ModelCompleteResult, On, PromptSubmitInput } f
 import { createRouter, decideSwitch, delegationHint, escalateConfigOf, escalationDirective, estimateTokens, isClearPrompt, routerObserve } from './register'
 import type { SwitchInput } from './register'
 import { readConfig, windowFor } from './classify'
+import { withoutReminder } from '../orchestrator/register'
 import { LOG_KEY, appended, formatAt, formatEntry, formatLog, parseCount, shortModel } from './log'
 import type { RouteLogEntry } from '../../types'
 
@@ -150,7 +151,7 @@ function world(on: On, bottom: Bottom) {
   on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
   // The prompt as it reached the engine, hidden context included.
   const prompts: PromptSubmitInput[] = []
-  on('prompt.submit', async (_$, e) => (prompts.push(e), { text: e.text, ...(e.context ? { context: e.context } : {}) }))
+  on('prompt.submit', async (_$, e) => (prompts.push(withoutReminder(e)), { text: e.text, ...(e.context ? { context: e.context } : {}) }))
   // What each main-loop step reports as its usage (the context the next decision sees).
   const usage: { context: number | null } = { context: null }
   on('session.end', async (_$, e) => ({ sessionId: e.sessionId }))
@@ -1481,6 +1482,10 @@ const replies = (...rs: ModelCompleteResult[]) => {
   let n = 0
   return { complete: () => rs[Math.min(n++, rs.length - 1)] as ModelCompleteResult }
 }
+// A gap past the default cacheTtlMinutes (60): two steps, each within the mock clock's waits per advance.
+const idleHour = async (w: ReturnType<typeof world>) => {
+  for (let k = 0; k < 2; k++) await w.clock.advance(31 * 60 * 1000)
+}
 const taskLog = (w: ReturnType<typeof world>) => (w.stored.filter(x => x.key === LOG_KEY).at(-1)?.value as RouteLogEntry[] | undefined) ?? []
 const lastShown = (w: ReturnType<typeof world>) => w.sets.filter(x => x.key === 'routerLast').at(-1)?.value as Record<string, unknown> | undefined
 // A compacted transcript: the summary as one message.
@@ -1559,7 +1564,7 @@ describe('router: task mode (the default)', () => {
     expect(log[0]?.committed).toBeUndefined()
     expect(log[1]).toMatchObject({ committed: true, to: 'claude-opus-5-5', labels: { specified: 'clear' } })
     const { text } = (await $.command.run(command('status'))) as { text: string }
-    expect(text).toContain('main loop task (switch at conf ≥ 0.75, ctx ≤ 50k, hint, escalation to claude-opus-5-5, cache ttl 5 min) · committed claude-opus-5-5')
+    expect(text).toContain('main loop task (switch at conf ≥ 0.75, ctx ≤ 50k, hint, escalation to claude-opus-5-5, cache ttl 60 min) · committed claude-opus-5-5')
   })
 
   test('a vague prompt with a traceback counts as clear', async ($, on) => {
@@ -1676,7 +1681,7 @@ describe('router: task mode (the default)', () => {
     const w = world(on, { ...replies(labelled('general/medium'), labelled('reasoning/high')), store: {} })
     w.usage.context = 150_000
     await turn($, 'Review this diff', 't1')
-    await w.clock.advance(6 * 60 * 1000)
+    await idleHour(w)
     await turn($, 'Now design the sharding scheme', 't2')
     expect(w.sent.at(-1)).toEqual({ model: 'claude-opus-5-5', effort: 'high' })
     expect(w.prompts[1]?.context).toBeUndefined()
@@ -1686,7 +1691,7 @@ describe('router: task mode (the default)', () => {
     expect(log[2]).toMatchObject({ committed: true, ctx: 150_000 })
   })
 
-  test('within cacheTtlMinutes the commitment holds (escalated); a 60-minute TTL holds it longer', { options: { cacheTtlMinutes: 60 } }, async ($, on) => {
+  test('within cacheTtlMinutes (60 by default) the commitment holds (escalated)', async ($, on) => {
     const w = world(on, { ...replies(labelled('general/medium'), labelled('reasoning/high')), store: {} })
     w.usage.context = 150_000
     await turn($, 'Review this diff', 't1')
@@ -1696,12 +1701,22 @@ describe('router: task mode (the default)', () => {
     expect(taskLog(w).map(e => e.action)).toEqual(['switched', 'escalated'])
   })
 
+  test('cacheTtlMinutes 5 (a 5-minute cache): a 6-minute gap drops the commitment', { options: { cacheTtlMinutes: 5 } }, async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium'), labelled('reasoning/high')), store: {} })
+    w.usage.context = 150_000
+    await turn($, 'Review this diff', 't1')
+    await w.clock.advance(6 * 60 * 1000)
+    await turn($, 'Now design the sharding scheme', 't2')
+    expect(w.sent.at(-1)).toEqual({ model: 'claude-opus-5-5', effort: 'high' })
+    expect(taskLog(w).map(e => e.action)).toEqual(['switched', 'rerouted', 'switched'])
+  })
+
   test('the window guard stays after an idle re-route', { options: { profile: 'databricks', chain: 'haiku' } }, async ($, on) => {
     // sonnet[1m] at 300k: an idle re-route lifts switchMaxContext, not haiku's 200k window
     const w = world(on, { ...replies(labelled('general/medium'), labelled('fast/low')), store: {} })
     w.usage.context = 300_000
     await turn($, 'Review this diff', 't1')
-    await w.clock.advance(10 * 60 * 1000)
+    await idleHour(w)
     await turn($, 'what is 2+2', 't2')
     expect(w.sent.at(-1)).toEqual({ model: DB_SONNET, effort: 'medium' })
     expect(taskLog(w).map(e => e.action)).toEqual(['switched', 'rerouted', 'hint'])
@@ -2079,6 +2094,216 @@ describe('router: task mode, committed, the hint from hintConfidence', () => {
     await prompts($, 2)
     expect(w.prompts[1]?.context?.[0]).toContain('NEXUS routes the subagent to claude-haiku-5-5')
     expect(reasons(w)).toEqual([['low-confidence', 'hint']])
+  })
+})
+
+// ---------- a light session: the move up, a large conversation, a confident light route ----------
+
+describe('router: task mode, a light session moves up to the medium cell', () => {
+  const OPUS = 'claude-opus-5-5'
+  const SONNET = 'claude-sonnet-5-5'
+  const HAIKU = 'claude-haiku-5-5'
+  // A route below minConfidence (0.6) falls back to general/medium: Sonnet, as Jev asked in the real session.
+  const sonnetAt = (confidence: number) => labelled('general/medium', undefined, confidence)
+  // p1 commits a Haiku session (fast/low on Haiku: the same model); the next prompts route as given.
+  const haikuSession = (on: On, ctx: number, ...next: ModelCompleteResult[]) => {
+    const w = world(on, { ...replies(labelled('fast/low'), ...next), session: { messages: [], model: HAIKU }, store: {} })
+    w.usage.context = ctx
+    return w
+  }
+  const statusText = async ($: Engine) => ((await $.command.run(command('status'))) as { text: string }).text
+
+  test('committed on Haiku, a Sonnet route at 0.37: moves up to Sonnet (switched, recover-medium) and re-commits it', async ($, on) => {
+    const w = haikuSession(on, 5_000, sonnetAt(0.37))
+    await promptTurn($, 'p1', 't1', HAIKU, 1)
+    expect(await statusText($)).toContain(`· committed ${HAIKU}`)
+    await promptTurn($, 'p2', 't2', HAIKU, 3)
+    expect(w.sent).toEqual([
+      { model: HAIKU, effort: 'low' },
+      { model: SONNET, effort: 'medium' },
+    ])
+    expect(lastShown(w)).toMatchObject({ model: SONNET, action: 'switched', committed: true, contextTokens: 5_000 })
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'switched', reason: 'recover-medium', committed: true, from: HAIKU, to: SONNET, confidence: 0.37 })
+    expect(await statusText($)).toContain(`· committed ${SONNET}`)
+    // the next one at the same route is Sonnet already: kept (same-model)
+    await promptTurn($, 'p3', 't3', HAIKU, 5)
+    expect(w.sent.at(-1)).toEqual({ model: SONNET, effort: 'medium' })
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'kept', reason: 'same-model' })
+  })
+
+  test('at 170k, far past switchMaxContext: the move up is not held back', async ($, on) => {
+    const w = haikuSession(on, 170_000, sonnetAt(0.54))
+    await promptTurn($, 'p1', 't1', HAIKU, 1)
+    await promptTurn($, 'p2', 't2', HAIKU, 3)
+    expect(w.sent.at(-1)).toEqual({ model: SONNET, effort: 'medium' })
+    expect(w.prompts[1]?.context).toBeUndefined()
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'switched', reason: 'recover-medium', committed: true, ctx: 170_000 })
+  })
+
+  test("a context past Sonnet's window: kept (low-confidence), still committed to Haiku", { options: { contextWindows: '{"sonnet":100000}' } }, async ($, on) => {
+    const w = haikuSession(on, 170_000, sonnetAt(0.37))
+    await promptTurn($, 'p1', 't1', HAIKU, 1)
+    await promptTurn($, 'p2', 't2', HAIKU, 3)
+    expect(w.sent.at(-1)).toEqual({ model: HAIKU, effort: 'low' })
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'low-confidence', reason: 'confidence' })
+    expect(await statusText($)).toContain(`· committed ${HAIKU}`)
+  })
+
+  test('an Opus route at 0.7 moves up to the medium cell (Sonnet at medium), not to the routed Opus', async ($, on) => {
+    const w = haikuSession(on, 5_000, labelled('reasoning/high', undefined, 0.7))
+    await promptTurn($, 'p1', 't1', HAIKU, 1)
+    await promptTurn($, 'p2', 't2', HAIKU, 3)
+    expect(w.sent.at(-1)).toEqual({ model: SONNET, effort: 'medium' })
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'switched', reason: 'recover-medium', route: 'reasoning', difficulty: 'high', to: SONNET })
+  })
+
+  test('a lighter or same-tier route at low confidence on Haiku: no move', async ($, on) => {
+    const w = haikuSession(on, 5_000, labelled('fast/low', undefined, 0.62))
+    await promptTurn($, 'p1', 't1', HAIKU, 1)
+    await promptTurn($, 'p2', 't2', HAIKU, 3)
+    expect(w.sent.at(-1)).toEqual({ model: HAIKU, effort: 'low' })
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'kept', reason: 'same-model' })
+  })
+
+  test('a heavier route at low confidence on a session at the medium cell: unchanged (low-confidence)', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium'), labelled('reasoning/high', undefined, 0.7)), session: { messages: [], model: SONNET }, store: {} })
+    w.usage.context = 5_000
+    await promptTurn($, 'p1', 't1', SONNET, 1)
+    await promptTurn($, 'p2', 't2', SONNET, 3)
+    expect(w.sent.at(-1)).toEqual({ model: SONNET, effort: 'medium' })
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'low-confidence', reason: 'confidence', from: SONNET, to: OPUS })
+    expect(await statusText($)).toContain(`· committed ${SONNET}`)
+  })
+
+  test('a session committed above the medium cell (Opus): a low-confidence route is not a move up (low-confidence)', async ($, on) => {
+    const w = world(on, { ...replies(labelled('coding/high'), sonnetAt(0.37)), session: { messages: [], model: OPUS }, store: {} })
+    w.usage.context = 5_000
+    await promptTurn($, 'p1', 't1', OPUS, 1)
+    await promptTurn($, 'p2', 't2', OPUS, 3)
+    expect(w.sent.at(-1)).toEqual({ model: OPUS, effort: 'high' })
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'low-confidence', reason: 'confidence', from: OPUS })
+  })
+
+  test('an idle re-route no longer re-commits Haiku while the route asks heavier: it moves up and commits Sonnet', async ($, on) => {
+    const w = haikuSession(on, 107_000, sonnetAt(0.43), sonnetAt(0.51))
+    await promptTurn($, 'p1', 't1', HAIKU, 1)
+    await idleHour(w)
+    await promptTurn($, 'p2', 't2', HAIKU, 3)
+    expect(w.sent.at(-1)).toEqual({ model: SONNET, effort: 'medium' })
+    const log = taskLog(w)
+    expect(log.map(e => [e.action, e.reason])).toEqual([
+      ['kept', 'same-model'],
+      ['rerouted', 'idle'],
+      ['switched', 'recover-medium'],
+    ])
+    expect(log[2]).toMatchObject({ committed: true, from: HAIKU, to: SONNET, ctx: 107_000 })
+    expect(await statusText($)).toContain(`· committed ${SONNET}`)
+  })
+
+  test('adaptive: a Sonnet route at 0.5 moves a Haiku session up too, past switchMaxContext, nothing committed', { options: { routeMainLoop: 'adaptive' } }, async ($, on) => {
+    const w = haikuSession(on, 170_000, sonnetAt(0.5))
+    await promptTurn($, 'p1', 't1', HAIKU, 1)
+    await promptTurn($, 'p2', 't2', HAIKU, 3)
+    expect(w.sent.at(-1)).toEqual({ model: SONNET, effort: 'medium' })
+    expect(lastShown(w)).toMatchObject({ action: 'switched' })
+    expect(lastShown(w)?.committed).toBeUndefined()
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'switched', reason: 'recover-medium', to: SONNET })
+    expect(taskLog(w).at(-1)?.committed).toBeUndefined()
+  })
+
+  test('adaptive: on a Sonnet session the low-confidence keep is unchanged', { options: { routeMainLoop: 'adaptive' } }, async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium'), labelled('reasoning/high', undefined, 0.7)), session: { messages: [], model: SONNET }, store: {} })
+    w.usage.context = 5_000
+    await promptTurn($, 'p1', 't1', SONNET, 1)
+    await promptTurn($, 'p2', 't2', SONNET, 3)
+    expect(w.sent.at(-1)).toEqual({ model: SONNET, effort: 'medium' })
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'low-confidence', reason: 'confidence' })
+  })
+})
+
+describe('router: task mode, a large conversation is not light work', () => {
+  const SONNET = 'claude-sonnet-5-5'
+  const HAIKU = 'claude-haiku-5-5'
+  // p1 commits a Sonnet session; an idle gap re-routes; p2 is fast/low at 0.82, clear.
+  const afterIdle = async ($: Engine, on: On, ctx: number) => {
+    const w = world(on, { ...replies(labelled('general/medium'), labelled('fast/low', undefined, 0.82)), session: { messages: [], model: SONNET }, store: {} })
+    w.usage.context = ctx
+    await promptTurn($, 'p1', 't1', SONNET, 1)
+    await idleHour(w)
+    await promptTurn($, 'p2', 't2', SONNET, 3)
+    return w
+  }
+
+  test('a cold-cache re-route at 107k: fast/low at 0.82 does not switch to Haiku (switchMaxContext holds), kept with the hint', async ($, on) => {
+    const w = await afterIdle($, on, 107_000)
+    expect(w.sent.at(-1)).toEqual({ model: SONNET, effort: 'medium' })
+    expect(w.prompts[1]?.context?.[0]).toContain('NEXUS routes the subagent to claude-haiku-5-5')
+    const log = taskLog(w)
+    expect(log.map(e => [e.action, e.reason])).toEqual([
+      ['kept', 'same-model'],
+      ['rerouted', 'idle'],
+      ['hint', 'context'],
+    ])
+    expect(log[2]).toMatchObject({ committed: true, from: SONNET, to: HAIKU, ctx: 107_000 })
+  })
+
+  test('the same at 30k switches to Haiku and commits it', async ($, on) => {
+    const w = await afterIdle($, on, 30_000)
+    expect(w.sent.at(-1)).toEqual({ model: HAIKU, effort: 'low' })
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'switched', committed: true, to: HAIKU, ctx: 30_000 })
+  })
+})
+
+describe('router: task mode, a confident light route on a vague prompt', () => {
+  const OPUS = 'claude-opus-5-5'
+  const SONNET = 'claude-sonnet-5-5'
+  const HAIKU = 'claude-haiku-5-5'
+  const vague = { specified: 'vague', specifiedConfidence: 0.8 }
+  const statusText = async ($: Engine) => ((await $.command.run(command('status'))) as { text: string }).text
+
+  test('"install glab": fast/low at 0.84, context 0, on Opus: switches to Haiku (start-light), nothing committed; the next clear prompt decides', async ($, on) => {
+    const w = world(on, { ...replies(labelled('fast/low', vague, 0.84), labelled('coding/high')), session: { messages: [], model: OPUS }, store: {} })
+    await promptTurn($, 'install glab', 't1', OPUS, 1)
+    expect(w.sent).toEqual([{ model: HAIKU, effort: 'low' }])
+    expect(w.prompts[0]?.context).toBeUndefined()
+    expect(lastShown(w)).toMatchObject({ model: HAIKU, action: 'switched', contextTokens: 0 })
+    expect(lastShown(w)?.committed).toBeUndefined()
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', reason: 'start-light', from: OPUS, to: HAIKU, ctx: 0, confidence: 0.84 }])
+    expect(taskLog(w)[0]?.committed).toBeUndefined()
+    expect(await statusText($)).toContain('· not committed')
+    w.usage.context = 10_000
+    await promptTurn($, 'p2', 't2', OPUS, 3)
+    expect(w.sent.at(-1)).toEqual({ model: OPUS, effort: 'high' })
+    expect(taskLog(w).at(-1)).toMatchObject({ action: 'switched', committed: true, from: HAIKU, to: OPUS })
+  })
+
+  test('at 0.6 (below switchConfidence): moved down to Sonnet as before (start-medium), the hint rides along', async ($, on) => {
+    const w = world(on, { ...replies(labelled('fast/low', vague, 0.6)), session: { messages: [], model: OPUS }, store: {} })
+    await promptTurn($, 'install glab', 't1', OPUS, 1)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(w.prompts[0]?.context?.[0]).toContain('NEXUS routes the subagent to claude-haiku-5-5')
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', reason: 'start-medium', to: SONNET }])
+  })
+
+  test('on a Sonnet session too: a confident light route takes its cell', async ($, on) => {
+    const w = world(on, { ...replies(labelled('fast/low', vague, 0.84)), session: { messages: [], model: SONNET }, store: {} })
+    await promptTurn($, 'install glab', 't1', SONNET, 1)
+    expect(w.sent).toEqual([{ model: HAIKU, effort: 'low' }])
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', reason: 'start-light', from: SONNET, to: HAIKU }])
+  })
+
+  test("past Haiku's window: no start-light; the Opus session moves down to Sonnet", { options: { contextWindows: '{"haiku":20000}' } }, async ($, on) => {
+    const w = world(on, { ...replies(labelled('fast/low', vague, 0.84)), session: { messages: UNDER_WAY, tokens: 30_000, model: OPUS }, store: {} })
+    await promptTurn($, 'install glab', 't1', OPUS, 40)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(taskLog(w)).toMatchObject([{ action: 'switched', reason: 'start-medium', ctx: 30_000 }])
+  })
+
+  test('the context unknown at the prompt and at the request: kept (unknown-context)', async ($, on) => {
+    const w = world(on, { ...replies(labelled('fast/low', vague, 0.84)), session: { model: SONNET }, store: {} })
+    await promptTurn($, 'install glab', 't1', SONNET, 40)
+    expect(w.sent).toEqual([{ model: SONNET, effort: 'medium' }])
+    expect(taskLog(w).map(e => e.action)).toEqual(['unknown-context'])
   })
 })
 

@@ -8,18 +8,19 @@ import type { Engine } from 'claude-code/testing'
 import type { ModelCompleteResult, On, PromptSubmitInput } from 'claude-code'
 
 import type { Loop, ModelUse, RouteMark, Step } from '../types'
+import { withoutReminder } from './orchestrator/register'
 
 const SESSION_MODEL = 'session-model'
 const HAIKU = 'claude-haiku-5-5'
 const OPUS = 'claude-opus-5-5'
 const SONNET = 'claude-sonnet-5-5'
 const USAGE = { input_tokens: 10, output_tokens: 5, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
-// A haiku reply for one cell of the route matrix, `reasoning/high`; `general/low vague` adds the specified label.
+// A haiku reply for one cell of the route matrix, `reasoning/high`; `general/low vague` adds the specified label, `general/low vague 0.62` the route's confidence (0.9 by default).
 const haiku = (answer: string): ModelCompleteResult => {
-  const [cell = '', specified] = answer.split(' ')
+  const [cell = '', specified, confidence = '0.9'] = answer.split(' ')
   const [route, difficulty] = cell.split('/')
   const labels = specified ? { specified, specifiedConfidence: 0.8 } : {}
-  return { isAnswered: true, text: JSON.stringify({ route, confidence: 0.9, difficulty, difficultyConfidence: 0.9, ...labels }), usage: USAGE }
+  return { isAnswered: true, text: JSON.stringify({ route, confidence: Number(confidence), difficulty, difficultyConfidence: 0.9, ...labels }), usage: USAGE }
 }
 
 const LOOPS = { plugin: 'nexus', key: 'loops' } as const
@@ -83,7 +84,7 @@ function world(on: On, route: string | (() => string), opts: { failRouterState?:
     })
   }
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
-  on('prompt.submit', async (_$, e) => (w.prompts.push(e), { text: e.text, ...(e.context ? { context: e.context } : {}) }))
+  on('prompt.submit', async (_$, e) => (w.prompts.push(withoutReminder(e)), { text: e.text, ...(e.context ? { context: e.context } : {}) }))
   on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
   on('turn.step', async function* (_$, e) {
     w.sent.push({ model: e.model, effort: e.effort, ...(e.agentId ? { agentId: e.agentId } : {}) })
@@ -288,7 +289,8 @@ describe('router + HUD: one hook per shared event', () => {
   })
 
   test('task: a vague first prompt on an Opus session moves it down to Sonnet, shown switched, nothing committed', async ($, on) => {
-    const w = world(on, 'general/low vague')
+    // below switchConfidence: the move-down, not the routed light cell
+    const w = world(on, 'general/low vague 0.62')
     on('session.messages', async () => ({ value: [] as never }))
     on('session.model', async () => ({ value: OPUS }))
     await $.prompt.submit({ text: 'hello there', wait: false, origin: { kind: 'composer' } })
@@ -301,7 +303,23 @@ describe('router + HUD: one hook per shared event', () => {
     expect(trail.at(-1)).toMatchObject({ loop: 'main', model: SONNET, action: 'switched', contextTokens: 0 })
     expect(w.lastSets.at(-1)).not.toHaveProperty('committed')
     const { text } = (await $.command.run(route('log'))) as { text: string }
-    expect(text.split('\n')[1]).toMatch(/^\d\d-\d\d \d\d:\d\d main  general\/low 0\.90 haiku  switched \(start-medium\) opus 5\.5 → sonnet 5\.5  \[vague\]  ctx 0$/)
+    expect(text.split('\n')[1]).toMatch(/^\d\d-\d\d \d\d:\d\d main  general\/low 0\.62 haiku  switched \(start-medium\) opus 5\.5 → sonnet 5\.5  \[vague\]  ctx 0$/)
+    expect(((await $.command.run(route('status'))) as { text: string }).text).toContain('· not committed')
+  })
+
+  test('task: a confident light route on a vague first prompt takes its cell (Haiku), nothing committed', async ($, on) => {
+    // "install glab": fast/low at 0.9 on an Opus session, context 0
+    const w = world(on, 'fast/low vague')
+    on('session.messages', async () => ({ value: [] as never }))
+    on('session.model', async () => ({ value: OPUS }))
+    await $.prompt.submit({ text: 'install glab', wait: false, origin: { kind: 'composer' } })
+    await $.turn.start({ text: 'install glab', turnId: 't1' })
+    await drain($.turn.step({ turnId: 't1', index: 0, model: OPUS, effort: 'high', messageCount: 1 }))
+    expect(w.sent).toEqual([{ model: 'claude-haiku-5-5', effort: 'low' }])
+    expect(w.prompts[0]?.context).toBeUndefined()
+    expect(w.lastSets.at(-1)).not.toHaveProperty('committed')
+    const { text } = (await $.command.run(route('log'))) as { text: string }
+    expect(text.split('\n')[1]).toMatch(/^\d\d-\d\d \d\d:\d\d main  fast\/low 0\.90 haiku  switched \(start-light\) opus 5\.5 → haiku 5\.5  \[vague\]  ctx 0$/)
     expect(((await $.command.run(route('status'))) as { text: string }).text).toContain('· not committed')
   })
 
