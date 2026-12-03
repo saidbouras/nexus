@@ -81,8 +81,8 @@ Full steps: [docs/INSTALL.md](docs/INSTALL.md).
 The default `routeMainLoop` mode is `task`:
 
 1. **Start.** The session starts on the model Claude Code is set to (Sonnet in the quick start).
-2. **Commit.** Vague prompts at the start of a session ("ok", "let's look at this") commit nothing: the model stays, except that a session on a heavier model than Sonnet moves down to Sonnet. The first clear prompt picks a model, and that model is committed.
-3. **Keep.** While the cache is warm, a lighter or equal model is kept. A heavier one switches only if the context is small (`switchMaxContext`).
+2. **Commit.** Vague prompts at the start of a session ("ok", "let's look at this") commit nothing: the model stays, except that a session on a heavier model than Sonnet moves down to Sonnet, or to a lighter model when the route is confident. The first clear prompt picks a model, and that model is committed.
+3. **Keep.** While the cache is warm, a lighter or equal model is kept. A heavier one switches only if the context is small (`switchMaxContext`). A session on a model lighter than Sonnet moves up to Sonnet instead of staying stuck.
 4. **Escalate.** If a heavier model is needed and switching would drop the cache, the main model keeps running. NEXUS asks it to hand the hard part to the `nexus:frontier` subagent (Opus) or to call `consult`.
 5. **Re-route.** The commitment is dropped after `/clear`, a compaction, a resume, or an idle gap longer than `cacheTtlMinutes`. The next clear prompt can switch freely.
 
@@ -126,7 +126,7 @@ Open the settings with `/plugin configure nexus@nexus`, then run `/reload-plugin
 | `routeMainLoop` | `task` | `task`, `adaptive`, `every-turn`, `session-start` or `off`. Subagents are routed in every mode. |
 | `switchMaxContext` | `50000` | Largest context (tokens) at which the main model may switch. Above it the model is kept. |
 | `switchConfidence` | `0.75` | `task` and `adaptive`: minimum confidence to switch. |
-| `cacheTtlMinutes` | `5` | `task`: idle time after which the cache counts as cold. Use `60` if your provider caches for an hour. |
+| `cacheTtlMinutes` | `60` | `task`: idle time after which the cache counts as cold. Match your provider's cache lifetime (Claude Code asks for one hour; use `5` for a five-minute cache). |
 | `chain` | `jev,haiku,local` | Classifier steps, in order. Remove a name to disable that step. |
 | `fallbackPolicy` | `ask` | When a step fails: `ask`, `never` (stay on the current model) or `auto`. |
 | `jevUrl` | empty | Databricks AI Gateway endpoint. Setting it selects the gateway route. |
