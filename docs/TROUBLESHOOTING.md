@@ -14,11 +14,22 @@ Format: symptom, cause, fix. Start with `/route status` and `/plugin`.
 
 ## The main session always stays on Opus (or one model)
 
-- Cause in `task` mode (the default): the session starts on the model Claude Code is set to. It commits to a model only on the first clear prompt (a vague prompt, an acknowledgement or a follow-up commits nothing), then keeps that model to protect the prompt cache. If `model` is `opus`, the session starts on Opus. Before the commit, a vague prompt moves a session that runs on a model heavier than the medium model down to the medium model (Sonnet by default), logged `switched` with the reason `start-medium`, if the routed model is not heavier and the context is within `switchMaxContext` and fits the medium model's window. After the commit, a lighter routed model is only suggested as a subagent hint. A heavier need later is handled by escalation to an Opus subagent, not by a switch.
+- Cause in `task` mode (the default): the session starts on the model Claude Code is set to. It commits to a model only on the first clear prompt (a vague prompt, an acknowledgement or a follow-up commits nothing), then keeps that model to protect the prompt cache (a confident light route on a vague prompt is the exception: [An install request stays on the heavy model](#an-install-request-stays-on-the-heavy-model)). If `model` is `opus`, the session starts on Opus. Before the commit, a vague prompt moves a session that runs on a model heavier than the medium model down to the medium model (Sonnet by default), logged `switched` with the reason `start-medium`, if the routed model is not heavier and the context is within `switchMaxContext` and fits the medium model's window. After the commit, a lighter routed model is only suggested as a subagent hint. A heavier need later is handled by escalation to an Opus subagent, not by a switch.
 - Fix in `task` mode: still set Claude Code's `model` to `sonnet` so the session starts on the medium model; the move down is a safety net, not a replacement, and it happens only on a vague prompt before the commit. Open the session with a clear, specific prompt. A prompt whose `specified=clear` confidence is below `clearConfidence` (0.5 by default) counts as vague. Check `/route log` for `vague`, `switched` (reason `start-medium`), `escalated` and `rerouted`.
 - Cause in `adaptive` mode: usually only the first prompt can switch. A session's context passes `switchMaxContext` (50,000 tokens by default) after the first turn, since even a fresh session already sends about 30-50k tokens of system prompt and tools. Later decisions are kept and turned into a hidden delegation hint, so the prompt cache keeps serving. A Haiku target is also blocked by the 200k window guard once the context exceeds it.
 - Check: run `/route log`. Entries show `kept` with the reason and the context size, and `unknown-context` when the size could not be measured.
 - Fix: set `model` to `sonnet`, raise `switchMaxContext`, use `routeMainLoop=every-turn` (it accepts cache re-reads on each switch), or pin a route with `/route pin`.
+
+## My session is stuck on the light model
+
+- Cause: the session runs on a model lighter than the medium model (`general/medium`, Sonnet by default), often Haiku after an acknowledgement or a short prompt was classified as light work. The classifier's confidence for a heavier model is often below `switchConfidence`, which used to keep the light model on every prompt and again after each idle re-route.
+- Fix: update NEXUS. In `task` mode (and in `adaptive`), when the routed model is heavier than the session model, the session model is lighter than the medium model and the confidence is below `switchConfidence`, the main loop now moves up to the medium model and commits it. It is logged `switched` with the reason `recover-medium` and needs no confidence. `switchMaxContext` does not block it, but the context must be known and fit the medium model's window. A move into the light tier is the other way round: it always needs the real `switchMaxContext`, even on a cold cache. See [Main-loop routing and the prompt cache](CONFIGURATION.md#main-loop-routing-and-the-prompt-cache). Check `/route log` for `recover-medium`.
+- If a typo such as "yes vasi" moved the model down, it is skipped as an acknowledgement now; see [Continuation prompts](CONFIGURATION.md#continuation-prompts).
+
+## An install request stays on the heavy model
+
+- Cause: a first prompt such as "install glab" does not state a task, so it is vague and commits nothing. Before the first commit, a vague prompt used to keep the session's model unless it was heavier than the medium model.
+- Fix: a vague first prompt whose route is lighter than the medium model and than the session model, at `switchConfidence` or above, now switches to that routed model, still without committing, so the next clear prompt decides. It is logged `switched` with the reason `start-light`. If it does not happen, `/route log` shows why: confidence below `switchConfidence` (`vague`), a context above `switchMaxContext` (never lifted for this move), or an unknown context (`unknown-context`).
 
 ## The main session didn't escalate
 
@@ -33,7 +44,7 @@ Format: symptom, cause, fix. Start with `/route status` and `/plugin`.
 
 ## A short prompt didn't change the model
 
-- Cause: expected. A prompt that is only an acknowledgement ("ok", "yes do it", "continue", "oui", "vas-y") skips the classifier and the turn stays on the current model. `/route status` counts these as `skipped (continuation)`. A longer prompt such as "ok now redesign the auth flow" is classified as usual.
+- Cause: expected. A prompt that is only an acknowledgement ("ok", "yes do it", "continue", "oui", "vas-y"), or one with a typo in it ("contniue"), skips the classifier and the turn stays on the current model. `/route status` counts these as `skipped (continuation)`. A longer prompt such as "ok now redesign the auth flow" is classified as usual.
 - Fix: set `continuationSkip` to `false` to classify every prompt, or edit `continuationPhrases` to change the list. See [CONFIGURATION.md](CONFIGURATION.md#continuation-prompts).
 
 ## No delegation hint on a lighter route
@@ -84,10 +95,10 @@ Format: symptom, cause, fix. Start with `/route status` and `/plugin`.
 - Cause: the Jev model is not deployed in your workspace's region, or the TypeSafe preview is not enabled for the workspace. In some regions Jev also needs cross-Geo processing to be turned on.
 - Fix: ask your workspace admin to enable the preview and cross-Geo processing, and to confirm the Jev endpoint exists in your region. Until then, remove `jev` from `chain` (for example `haiku,local`) or set `fallbackPolicy` to `auto`.
 
-## `nexus: its prompt.compose hook was skipped ... cc-plugin-sec-default runs first`
+## The orchestrator reminder never appears
 
-- Cause: a managed security plugin (`cc-plugin-sec-default`) is placed first in the hook order and skips NEXUS's `prompt.compose` hook. That hook only adds the orchestrator reminder to the system prompt, so the reminder is missing. Routing, the delegation hint and the escalation directive use other hooks and still work. The hook order is set by your organisation's managed settings, not by NEXUS.
-- Fix: nothing is needed for routing. To get the reminder back, ask whoever manages the Claude Code settings whether NEXUS can run before the security plugin, or call the `orchestrator` skill yourself. To silence the message, set `orchestratorReminder` to `false`.
+- Cause: `orchestratorReminder` is `false`, or the prompt was not one you sent. The reminder is attached to each prompt you type (or send through Remote Control or an SDK host) as hidden context. It is not attached to notifications, scheduled prompts or meta prompts, and subagents never receive it. Earlier versions put it in the system prompt through `prompt.compose`; another plugin ordered before NEXUS could consume that event, so the reminder never reached the model and Claude Code logged that the hook was skipped. It now rides on `prompt.submit`, which the router already relies on, so that message no longer applies.
+- Fix: check that `orchestratorReminder` is not `false`, then `/reload-plugins`. To get the same guidance in a subagent or an unattended run, call the `orchestrator` skill yourself.
 
 ## Stale plugin after update or reload
 

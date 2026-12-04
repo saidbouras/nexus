@@ -82,7 +82,12 @@ export type RouterDecision = {
  *   subagent spawned or a subagent turn classified onto it, a `session-start`
  *   first decision); `reason` `start-medium` (`task` mode): a vague prompt
  *   moved a session heavier than the `general/medium` model down to it
- *   before the first commit, nothing committed (`to` is that model).
+ *   before the first commit, nothing committed (`to` is that model);
+ *   `start-light` (`task` mode): a vague prompt confidently routed lighter
+ *   than that model took its routed cell, nothing committed;
+ *   `recover-medium` (`task` and `adaptive`): a low-confidence heavier route
+ *   moved a session lighter than the `general/medium` model up to it (`to`
+ *   is that model; in `task` mode it is committed).
  * - `kept`: the model stayed (`reason`: `context`, `window`, `same-model`,
  *   or `resumed` for `session-start` in a conversation that was not fresh).
  * - `hint`: kept, and a delegation note was attached to the prompt.
@@ -123,11 +128,11 @@ export type RouteLogEntry = {
   backend?: 'jev' | 'haiku' | 'local'
   /** The model before the decision, when known. */
   from?: string
-  /** The routed model (the one the route chose, applied or not); for a `start-medium` move-down, the model moved to. */
+  /** The routed model (the one the route chose, applied or not); for a `start-medium` move-down or a `recover-medium` move-up, the model moved to. */
   to?: string
   /** The main loop's context in tokens, when known (measured or estimated). */
   ctx?: number
-  /** Why: `context`, `window`, `confidence`, `same-model`, `resumed`, `committed`, `start-medium`, `hint` (on `vague` and `low-confidence`), `hint-repeat`, or a `RerouteReason`. */
+  /** Why: `context`, `window`, `confidence`, `same-model`, `resumed`, `committed`, `start-medium`, `start-light`, `recover-medium`, `hint` (on `vague` and `low-confidence`), `hint-repeat`, or a `RerouteReason`. */
   reason?: string
   /** The classifier's task labels, when it gave any. */
   labels?: RouteLabels
