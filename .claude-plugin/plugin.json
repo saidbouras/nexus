@@ -1,6 +1,6 @@
 {
   "name": "nexus",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "icon": "./.claude-plugin/icon.png",
   "description": "Model router, live HUD and orchestrator skill for Claude Code: routes each subagent to the right Claude model and shows the session live above the prompt.",
   "author": {
