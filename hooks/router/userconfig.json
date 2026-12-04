@@ -29,7 +29,7 @@
   "routeMainLoop": {
     "type": "string",
     "title": "Main-loop routing",
-    "description": "task (the default) = route per task, not per prompt: a vague prompt (an acknowledgement, a vague wish, no goal; the specified label) keeps the model and commits nothing; the first clear prompt goes through the adaptive switch rule and commits the model that runs after it; once committed, a lighter route keeps the model (with the delegation hint), a heavier one (haiku < sonnet < opus) switches while the context is <= Switch max context, else keeps the model and its cache and tells Claude to delegate the hard part to the nexus:frontier subagent or ask the consult tool (Escalation); a /clear, a resume, a compaction or an idle gap past Cache TTL drops the commitment. adaptive = classify every main-loop prompt; switch the model only when confidence >= Switch confidence, the context is <= Switch max context and fits the target's window, else keep the model (and its prompt cache) and hint Claude to delegate the work to a subagent the router puts on the routed model; every-turn = classify and switch on every prompt (a switch re-reads the conversation uncached; the window guard still applies); session-start = classify the first prompt and keep that model for the session; off = never route the main loop. Subagents are classified at each spawn in every mode.",
+    "description": "task (the default) = route per task, not per prompt: a vague prompt (an acknowledgement, a vague wish, no goal; the specified label below Clear confidence) commits nothing, keeps the model (with the delegation hint when the route is lighter) or, on a session heavier than the general/medium model (Sonnet by default) with the context <= Switch max context, moves it down to that model; the first clear prompt goes through the adaptive switch rule and commits the model that runs after it; once committed, a lighter route keeps the model (with the delegation hint), a heavier one (haiku < sonnet < opus) switches while the context is <= Switch max context, else keeps the model and its cache and tells Claude to delegate the hard part to the nexus:frontier subagent or ask the consult tool (Escalation); a /clear, a resume, a compaction or an idle gap past Cache TTL drops the commitment. adaptive = classify every main-loop prompt; switch the model only when confidence >= Switch confidence, the context is <= Switch max context and fits the target's window, else keep the model (and its prompt cache) and hint Claude to delegate the work to a subagent the router puts on the routed model; every-turn = classify and switch on every prompt (a switch re-reads the conversation uncached; the window guard still applies); session-start = classify the first prompt and keep that model for the session; off = never route the main loop. Subagents are classified at each spawn in every mode.",
     "options": [
       "task",
       "adaptive",
@@ -42,8 +42,14 @@
   "switchConfidence": {
     "type": "number",
     "title": "Switch confidence",
-    "description": "adaptive and task: the minimum classifier confidence to switch the main-loop model; below it the model is kept (and a hint may be attached in adaptive).",
+    "description": "adaptive and task: the minimum classifier confidence to switch the main-loop model; below it the model is kept (and a hint may be attached: in adaptive, or in task from Hint confidence on a lighter route).",
     "default": 0.75
+  },
+  "hintConfidence": {
+    "type": "number",
+    "title": "Hint confidence",
+    "description": "task, once committed: the minimum classifier confidence for the delegation hint when the route is lighter than the committed model (a route at Switch confidence or above gets it whatever this value). The model is kept either way. The same hint is not attached to two prompts in a row.",
+    "default": 0.6
   },
   "switchMaxContext": {
     "type": "number",
@@ -54,7 +60,7 @@
   "delegationHint": {
     "type": "boolean",
     "title": "Delegation hint",
-    "description": "adaptive and task: when the model is kept although the router chose another (task: a lighter one), attach a one-line hidden note to that prompt suggesting a subagent for self-contained work (the router puts it on the routed model). Off attaches nothing.",
+    "description": "adaptive and task: when the model is kept although the router chose another (task: a lighter one, committed or on a vague prompt), attach a one-line hidden note to that prompt suggesting a subagent for self-contained work (the router puts it on the routed model). Off attaches nothing.",
     "default": true
   },
   "contextWindows": {
@@ -144,8 +150,14 @@
   "minConfidence": {
     "type": "number",
     "title": "Minimum confidence",
-    "description": "Below this top probability the route falls back to general.",
+    "description": "Below this top probability the route falls back to general, and the difficulty to medium. The specified label (task mode) has its own threshold, Clear confidence.",
     "default": 0.6
+  },
+  "clearConfidence": {
+    "type": "number",
+    "title": "Clear confidence",
+    "description": "task: the minimum specified=clear probability for a prompt to count as clear (a task stated); below it the prompt is vague and commits nothing. A snippet or traceback counts as clear whatever the label.",
+    "default": 0.5
   },
   "timeoutMs": {
     "type": "number",

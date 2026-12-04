@@ -406,4 +406,22 @@ describe('classify: tiers, the frontier model and the 0.7.0 settings', () => {
     expect(readConfig({ consultMax: 2.7 }).consultMax).toBe(2)
     expect(readConfig({ routeMainLoop: 'task' }).routeMainLoop).toBe('task')
   })
+
+  test('clearConfidence: 0.5 by default, apart from minConfidence; a non-number keeps the default', () => {
+    expect(readConfig({})).toMatchObject({ clearConfidence: 0.5, minConfidence: 0.6 })
+    expect(readConfig({ clearConfidence: 0.7 })).toMatchObject({ clearConfidence: 0.7, minConfidence: 0.6 })
+    expect(readConfig({ minConfidence: 0.8 }).clearConfidence).toBe(0.5)
+    expect(readConfig({ clearConfidence: '0.7' }).clearConfidence).toBe(0.5)
+    expect(readConfig({ clearConfidence: Number.NaN }).clearConfidence).toBe(0.5)
+  })
+
+  test('hintConfidence: 0.6 by default, apart from switchConfidence; a non-number keeps the default', () => {
+    expect(readConfig({})).toMatchObject({ hintConfidence: 0.6, switchConfidence: 0.75 })
+    expect(readConfig({ hintConfidence: 0.5 })).toMatchObject({ hintConfidence: 0.5, switchConfidence: 0.75 })
+    expect(readConfig({ switchConfidence: 0.9 }).hintConfidence).toBe(0.6)
+    // above switchConfidence is taken as given: the band below it is empty
+    expect(readConfig({ hintConfidence: 0.9 }).hintConfidence).toBe(0.9)
+    expect(readConfig({ hintConfidence: '0.5' }).hintConfidence).toBe(0.6)
+    expect(readConfig({ hintConfidence: Number.NaN }).hintConfidence).toBe(0.6)
+  })
 })

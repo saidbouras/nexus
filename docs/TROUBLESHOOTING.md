@@ -14,8 +14,8 @@ Format: symptom, cause, fix. Start with `/route status` and `/plugin`.
 
 ## The main session always stays on Opus (or one model)
 
-- Cause in `task` mode (the default): the session starts on the model Claude Code is set to. It commits to a model only on the first clear prompt (a vague prompt, an acknowledgement or a follow-up commits nothing), then keeps that model to protect the prompt cache. If `model` is `opus`, the session starts on Opus, and a lighter routed model is only suggested as a subagent hint. A heavier need later is handled by escalation to an Opus subagent, not by a switch.
-- Fix in `task` mode: set Claude Code's `model` to `sonnet` so the session starts on the medium model, and open the session with a clear, specific prompt. Check `/route log` for `vague`, `escalated` and `rerouted`.
+- Cause in `task` mode (the default): the session starts on the model Claude Code is set to. It commits to a model only on the first clear prompt (a vague prompt, an acknowledgement or a follow-up commits nothing), then keeps that model to protect the prompt cache. If `model` is `opus`, the session starts on Opus. Before the commit, a vague prompt moves a session that runs on a model heavier than the medium model down to the medium model (Sonnet by default), logged `switched` with the reason `start-medium`, if the routed model is not heavier and the context is within `switchMaxContext` and fits the medium model's window. After the commit, a lighter routed model is only suggested as a subagent hint. A heavier need later is handled by escalation to an Opus subagent, not by a switch.
+- Fix in `task` mode: still set Claude Code's `model` to `sonnet` so the session starts on the medium model; the move down is a safety net, not a replacement, and it happens only on a vague prompt before the commit. Open the session with a clear, specific prompt. A prompt whose `specified=clear` confidence is below `clearConfidence` (0.5 by default) counts as vague. Check `/route log` for `vague`, `switched` (reason `start-medium`), `escalated` and `rerouted`.
 - Cause in `adaptive` mode: usually only the first prompt can switch. A session's context passes `switchMaxContext` (50,000 tokens by default) after the first turn, since even a fresh session already sends about 30-50k tokens of system prompt and tools. Later decisions are kept and turned into a hidden delegation hint, so the prompt cache keeps serving. A Haiku target is also blocked by the 200k window guard once the context exceeds it.
 - Check: run `/route log`. Entries show `kept` with the reason and the context size, and `unknown-context` when the size could not be measured.
 - Fix: set `model` to `sonnet`, raise `switchMaxContext`, use `routeMainLoop=every-turn` (it accepts cache re-reads on each switch), or pin a route with `/route pin`.
@@ -35,6 +35,12 @@ Format: symptom, cause, fix. Start with `/route status` and `/plugin`.
 
 - Cause: expected. A prompt that is only an acknowledgement ("ok", "yes do it", "continue", "oui", "vas-y") skips the classifier and the turn stays on the current model. `/route status` counts these as `skipped (continuation)`. A longer prompt such as "ok now redesign the auth flow" is classified as usual.
 - Fix: set `continuationSkip` to `false` to classify every prompt, or edit `continuationPhrases` to change the list. See [CONFIGURATION.md](CONFIGURATION.md#continuation-prompts).
+
+## No delegation hint on a lighter route
+
+- Cause in `task` mode, after the commit: the hint needs a confidence of at least `hintConfidence` (0.6 by default). Below it the model is kept with no note, logged `low-confidence` with the reason `confidence`. A run of prompts asking for the same hint gets it once: the following ones are logged with the reason `hint-repeat`. With `delegationHint` off no hint is ever attached.
+- Check: run `/route log` and look at the confidence and the reason of the entry.
+- Fix: lower `hintConfidence` to get the hint more often, or ask for a subagent explicitly.
 
 ## A hint appears but Claude does not delegate
 
