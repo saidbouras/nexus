@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { DEFAULT_CONTINUATIONS, MAX_CONTINUATION_CHARS, isContinuation, normalise, parsePhrases } from './skip'
+import { DEFAULT_CONTINUATIONS, MAX_CONTINUATION_CHARS, isContinuation, normalise, parsePhrases, withinOneEdit } from './skip'
 import { readConfig } from './classify'
 
 const D = DEFAULT_CONTINUATIONS
@@ -42,6 +42,34 @@ describe('continuation skip: isContinuation', () => {
     const phrases = 'ok ok ok ok ok ok ok ok ok ok ok ok ok ok'
     expect(phrases.length).toBe(41)
     expect(isContinuation(phrases, D)).toBe(false)
+  })
+})
+
+describe('continuation skip: typos', () => {
+  for (const text of ['yes vasi', 'Yes vasi!', 'vazy', 'vas-i', 'go vas-y', 'oui vazy', 'contniue', 'continu', 'perfet', 'thankss', 'ok contniue', 'parfiat']) {
+    test(`"${text}" is a continuation`, () => {
+      expect(isContinuation(text, D)).toBe(true)
+    })
+  }
+
+  // The guard: real asks stay classified, including ones close to list entries.
+  for (const text of ['ok now fix the build', 'continue the migration to dev', 'merci de corriger le test', 'install', 'build', 'test', 'fix', 'six', 'text', 'tests', 'deploy', 'ok fix', 'continue tests', 'continue dev', 'ok now', 'yes vasi fix the build', 'vas-y fix', 'go fix', 'nexts', 'ye', 'oi', 'o', 'refactor', 'merge', 'commit', 'lint', 'run tests', 'sure thing']) {
+    test(`"${text}" is not`, () => {
+      expect(isContinuation(text, D)).toBe(false)
+    })
+  }
+
+  test('withinOneEdit: one insertion, deletion, substitution or swap; no more', () => {
+    expect(withinOneEdit('continue', 'contniue')).toBe(true)
+    expect(withinOneEdit('continue', 'continu')).toBe(true)
+    expect(withinOneEdit('merci', 'mercy')).toBe(true)
+    expect(withinOneEdit('continue', 'contine!!')).toBe(false)
+    expect(withinOneEdit('abcde', 'abxye')).toBe(false)
+  })
+
+  test('a word under 5 letters never fuzzy-matches; three words never do', () => {
+    expect(isContinuation('okk', D)).toBe(false)
+    expect(isContinuation('perfet continue ok', D)).toBe(false)
   })
 })
 

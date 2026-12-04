@@ -65,7 +65,7 @@ Before any activity the pane shows `standing by · no activity yet`.
 | `hint opus 5.5` | The model was kept and a one-line hidden note suggests a subagent for self-contained work. The router puts that subagent on the model named here. |
 | `vague` | `task` mode: the prompt did not state a task, so nothing is committed. The model stays, and a delegation hint may be added. |
 | `commit` | `task` mode: this decision committed the session's model. |
-| `switched` | The main model switched to the routed one. It appears after the loop name, with the context size. In `task` mode, `switched` without `commit` on a vague prompt is the move down from a heavier session model to the medium model; nothing is committed. |
+| `switched` | The main model switched to the routed one. It appears after the loop name, with the context size. In `task` mode, `switched` without `commit` on a vague prompt is the move down from a heavier session model to the medium model, or to a lighter one when the route is confident; nothing is committed. `switched · commit` can also be the move up from a model lighter than the medium model. |
 | `conf ████▏ 0.82` | The decision's confidence, from 0 to 1: the lower of the category's and the difficulty's confidence. Values below 0.6 are drawn in the warning color. |
 | `jev` | What decided: `jev`, `haiku`, `local`, `pin` for `/route pin`, or `frontier` for a `nexus:frontier` subagent (put on the frontier model without a classifier call). |
 | `@main` | The loop the decision applies to: `main`, or the name of a subagent. |
@@ -88,7 +88,7 @@ On a narrow terminal the line drops its less important parts first (the difficul
 | `general/low → ▌ sonnet 5.5 · ctx 3.0k · switched` | `task` mode: the session started on Opus and the prompt stated no task. The model moved down to the medium model (Sonnet) and nothing was committed. |
 | `coding/medium → kept ▌ sonnet 5.5 · ctx 150k   conf … 0.55` | The model was kept because the confidence was below `switchConfidence`. No note was added. |
 
-`/route log` lists the same outcomes as `switched`, `kept`, `hint`, `escalated`, `vague` and `low-confidence`, with `commit` on the committing entry (a `switched` entry with the reason `start-medium` has no `commit`). See [`/route` in detail](USAGE.md#route-in-detail).
+`/route log` lists the same outcomes as `switched`, `kept`, `hint`, `escalated`, `vague` and `low-confidence`, with `commit` on the committing entry (a `switched` entry with the reason `start-medium` or `start-light` has no `commit`; one with `recover-medium` does). See [`/route` in detail](USAGE.md#route-in-detail).
 
 ## The one-line form
 

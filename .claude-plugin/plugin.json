@@ -127,7 +127,7 @@
     "cacheTtlMinutes": {
       "type": "number",
       "title": "Cache TTL (minutes)",
-      "description": "task: after this many minutes with no main-loop request the prompt cache counts as cold: the commitment is dropped and the next clear prompt may switch whatever the context's size (the window guard still applies). 5 for the default cache; 60 when the provider caches for an hour.",
+      "description": "task: after this many minutes with no main-loop request the prompt cache counts as cold: the commitment is dropped and the next clear prompt may switch whatever the context's size (the window guard still applies; a move into the light tier still needs switchMaxContext). 5 for the default cache; 60 when the provider caches for an hour.",
       "default": 5
     },
     "jevUrl": {
@@ -205,7 +205,7 @@
     "orchestratorReminder": {
       "type": "boolean",
       "title": "Orchestrator reminder",
-      "description": "Add a short reminder to the system prompt to decide whether to split multi-step work across subagents (see the orchestrator skill). Off adds nothing.",
+      "description": "Attach a short hidden reminder to each prompt you send, to decide whether to split multi-step work across subagents (see the orchestrator skill). Off adds nothing.",
       "default": true
     },
     "stallMinutes": {

@@ -576,6 +576,9 @@ export function windowFor(model: string, cfg: Pick<RouterConfig, 'contextWindows
   return model.includes('[1m]') ? WINDOW_1M : WINDOW_DEFAULT
 }
 
+/** `cacheTtlMinutes` when unset or invalid: the default 5-minute prompt cache. */
+export const DEFAULT_CACHE_TTL_MINUTES = 5
+
 export function readConfig(options: Readonly<Record<string, unknown>>): RouterConfig {
   const str = (k: string, d: string) => (typeof options[k] === 'string' && (options[k] as string).trim() !== '' ? (options[k] as string).trim() : d)
   const num = (k: string, d: number) => (typeof options[k] === 'number' && Number.isFinite(options[k]) ? (options[k] as number) : d)
@@ -609,7 +612,7 @@ export function readConfig(options: Readonly<Record<string, unknown>>): RouterCo
     labels: typeof options.labels === 'boolean' ? options.labels : true,
     escalation: typeof options.escalation === 'boolean' ? options.escalation : true,
     consultMax: Math.max(0, Math.floor(num('consultMax', 5))),
-    cacheTtlMinutes: num('cacheTtlMinutes', 5) > 0 ? num('cacheTtlMinutes', 5) : 5,
+    cacheTtlMinutes: num('cacheTtlMinutes', DEFAULT_CACHE_TTL_MINUTES) > 0 ? num('cacheTtlMinutes', DEFAULT_CACHE_TTL_MINUTES) : DEFAULT_CACHE_TTL_MINUTES,
   }
 }
 

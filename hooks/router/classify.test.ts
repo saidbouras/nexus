@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import {
+  DEFAULT_CACHE_TTL_MINUTES,
   FRONTIER_AGENT,
   PROFILE_ROUTES,
   TASK_LABELS,
@@ -391,6 +392,7 @@ describe('classify: tiers, the frontier model and the 0.7.0 settings', () => {
 
   test('defaults: task, labels, escalation, 5 consults, 5-minute cache', () => {
     expect(readConfig({})).toMatchObject({ routeMainLoop: 'task', labels: true, escalation: true, consultMax: 5, cacheTtlMinutes: 5 })
+    expect(DEFAULT_CACHE_TTL_MINUTES).toBe(5)
   })
 
   test('the settings parse; bad values keep the defaults', () => {
