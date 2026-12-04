@@ -4,6 +4,8 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-04
+
 ### Changed
 - `task` mode, before the first commit: a vague prompt no longer always keeps the current model. If the session model is heavier than the medium model (the `general/medium` cell, Sonnet by default), the routed model is not heavier than the medium model, and the context is within `switchMaxContext` (no limit when the cache is cold after an idle gap or a compaction) and fits the medium model's window, the main loop moves down to the medium model with that cell's effort. Nothing is committed. There is no confidence requirement, because this is a move to the safe default and not to the routed model. It is logged `switched` with the reason `start-medium`, and the HUD shows `switched`, not `commit`. Seen live: a session that started on Opus (Claude Code's `model` setting was missing) stayed on Opus for 13 turns while Jev routed to Sonnet and Haiku, because the vague rule meant to protect a Sonnet start kept it there.
 - `task` mode: when a vague prompt is routed to a lighter model than the one that runs, the one-line delegation hint is now attached (with `delegationHint` on). It suggests a subagent on that lighter model and is logged `vague` with the reason `hint`. A vague decision used to attach nothing.
