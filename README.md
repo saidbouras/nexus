@@ -33,6 +33,7 @@ The sketch is illustrative. Columns depend on the version and the terminal width
 - **Escalation.** The `nexus:frontier` subagent type (Opus) and the `consult` tool (a second opinion from a frontier model).
 - **HUD.** Live usage, agents, tools, estimated cost and the latest routing decisions.
 - **Orchestrator skill.** Guides how work is split across subagents.
+- **Human docs skill.** Guides how documentation is written for the people who read it.
 - **Report.** `/route report` compares the estimated cost with an all-Opus baseline.
 - **Fails open.** If the classifier errors or times out, your request goes out unchanged.
 

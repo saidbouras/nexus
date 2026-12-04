@@ -17,6 +17,7 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 ### Added
 - Setting `clearConfidence` (default `0.5`): the minimum confidence of `specified=clear` for a prompt to count as clear in `task` mode. It replaces `minConfidence` for that test only; `minConfidence` (0.6) still applies to the category and the difficulty. Seen live: Jev answered `specified=clear` at 0.56, which counted as vague.
 - Setting `hintConfidence` (default `0.6`): in `task` mode after the commit, the minimum confidence for the delegation hint on a route lighter than the committed model. A route at `switchConfidence` or above gets the hint whatever this value.
+- `human-docs` skill: how to write a README, a docs page, a runbook, an ADR, CONTRIBUTING, a CHANGELOG or explanatory comments for the people who read them, and what to strip from documentation that reads like a research log.
 
 ## [1.0.0] - 2026-11-22
 

@@ -9,6 +9,7 @@ Order of work: the router decides first, then the request runs, then the HUD obs
 | `router` | `hooks/router/` | Classifies requests and sets the model and effort. Writes `routerLast`, `routerEnabled`, and the decision log. |
 | `hud` | `hooks/hud/` | Tracks loops, steps and models; renders the band above the prompt. Reads `routerLast`. |
 | `orchestrator` | `hooks/orchestrator/`, `skills/orchestrator/` | The skill plus an optional reminder attached to each prompt you send. Keeps no state. |
+| `human-docs` | `skills/human-docs/` | A skill only, no hook and no state. |
 
 ## Shared state
 
