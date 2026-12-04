@@ -126,7 +126,7 @@ Open the settings with `/plugin configure nexus@nexus`, then run `/reload-plugin
 | `routeMainLoop` | `task` | `task`, `adaptive`, `every-turn`, `session-start` or `off`. Subagents are routed in every mode. |
 | `switchMaxContext` | `50000` | Largest context (tokens) at which the main model may switch. Above it the model is kept. |
 | `switchConfidence` | `0.75` | `task` and `adaptive`: minimum confidence to switch. |
-| `cacheTtlMinutes` | `60` | `task`: idle time after which the cache counts as cold. Match your provider's cache lifetime (Claude Code asks for one hour; use `5` for a five-minute cache). |
+| `cacheTtlMinutes` | `5` | `task`: idle time after which the cache counts as cold. Use `60` if your provider caches for an hour. |
 | `chain` | `jev,haiku,local` | Classifier steps, in order. Remove a name to disable that step. |
 | `fallbackPolicy` | `ask` | When a step fails: `ask`, `never` (stay on the current model) or `auto`. |
 | `jevUrl` | empty | Databricks AI Gateway endpoint. Setting it selects the gateway route. |

@@ -576,8 +576,8 @@ export function windowFor(model: string, cfg: Pick<RouterConfig, 'contextWindows
   return model.includes('[1m]') ? WINDOW_1M : WINDOW_DEFAULT
 }
 
-/** `cacheTtlMinutes` when unset or invalid: the 1-hour prompt cache Claude Code requests. */
-export const DEFAULT_CACHE_TTL_MINUTES = 60
+/** `cacheTtlMinutes` when unset or invalid: the default 5-minute prompt cache. */
+export const DEFAULT_CACHE_TTL_MINUTES = 5
 
 export function readConfig(options: Readonly<Record<string, unknown>>): RouterConfig {
   const str = (k: string, d: string) => (typeof options[k] === 'string' && (options[k] as string).trim() !== '' ? (options[k] as string).trim() : d)

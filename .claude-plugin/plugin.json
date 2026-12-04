@@ -127,8 +127,8 @@
     "cacheTtlMinutes": {
       "type": "number",
       "title": "Cache TTL (minutes)",
-      "description": "task: after this many minutes with no main-loop request the prompt cache counts as cold: the commitment is dropped and the next clear prompt may switch whatever the context's size (the window guard still applies; a move into the light tier still needs switchMaxContext). Set it to the provider's prompt-cache TTL: 60 for the 1-hour cache Claude Code requests, 5 for a 5-minute one.",
-      "default": 60
+      "description": "task: after this many minutes with no main-loop request the prompt cache counts as cold: the commitment is dropped and the next clear prompt may switch whatever the context's size (the window guard still applies; a move into the light tier still needs switchMaxContext). 5 for the default cache; 60 when the provider caches for an hour.",
+      "default": 5
     },
     "jevUrl": {
       "type": "string",
