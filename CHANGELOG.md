@@ -4,6 +4,9 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Added
+- `human-docs` skill: how to write a README, a docs page, a runbook, an ADR, CONTRIBUTING, a CHANGELOG or explanatory comments for the people who read them, and what to strip from documentation that reads like a research log.
+
 ## [1.0.0] - 2026-11-22
 
 First stable release. Same routing behaviour as 0.7.2.
