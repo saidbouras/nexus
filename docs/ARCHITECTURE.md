@@ -2,13 +2,13 @@
 
 NEXUS is one Claude Code plugin with one hooks module, `hooks/register.tsx` (listed in `hooks/hooks.json`). It composes three modules: router, hud and orchestrator.
 
-Order of work: the router decides first, then the request runs, then the HUD observes. A plugin has one hooks module, and an event is hooked once without a matcher, so `hooks/register.tsx` holds the one hook for each shared event (`session.start`, `turn.start`, `turn.step`, `agent.spawn`) and runs the router's, the HUD's and the escalation layer's parts in turn. Each part is isolated: an error in one leaves the request as the engine had it and does not skip the others. Events used by one module only (`prompt.submit` for the router, `prompt.compose` for the orchestrator reminder) stay in that module.
+Order of work: the router decides first, then the request runs, then the HUD observes. A plugin has one hooks module, and an event is hooked once without a matcher, so `hooks/register.tsx` holds the one hook for each shared event (`session.start`, `turn.start`, `turn.step`, `agent.spawn`) and runs the router's, the HUD's and the escalation layer's parts in turn. Each part is isolated: an error in one leaves the request as the engine had it and does not skip the others. Events used by one module only (`prompt.submit` for the router and for the orchestrator reminder) stay in that module. The two `prompt.submit` hooks coexist because the reminder's hook has a matcher (it only sees prompts you send) and the router's has none. The router's runs first and the reminder is added after its hint.
 
 | Module | Files | Role |
 |---|---|---|
 | `router` | `hooks/router/` | Classifies requests and sets the model and effort. Writes `routerLast`, `routerEnabled`, and the decision log. |
 | `hud` | `hooks/hud/` | Tracks loops, steps and models; renders the band above the prompt. Reads `routerLast`. |
-| `orchestrator` | `hooks/orchestrator/`, `skills/orchestrator/` | The skill plus an optional system-prompt reminder. Keeps no state. |
+| `orchestrator` | `hooks/orchestrator/`, `skills/orchestrator/` | The skill plus an optional reminder attached to each prompt you send. Keeps no state. |
 | `human-docs` | `skills/human-docs/` | A skill only, no hook and no state. |
 
 ## Shared state
@@ -54,7 +54,8 @@ Subagents are classified at each spawn, and the model is set on `agent.spawn`. T
 - After each step the router records the main loop's context size (input + cache read + cache write of the last request) from the usage of the result; the next decision reads it.
 - A switch is never decided on an unknown context unless the conversation is fresh (for example after `/reload-plugins`, a restart or a resume). The router measures the request first (an estimate when no token count is available), or keeps the current model and records `unknown-context`.
 - In `task` mode the router also remembers one committed model per session and drops it when the cache is lost (`session.compact`, a `/clear`, a resume, or no main-loop request for more than `cacheTtlMinutes`).
-- Every outcome (main loop and subagents) is appended to the decision log in the plugin store (key `router.log`; setting `decisionLog`, default on), newest 200 kept; `/route log` reads it. Entries hold no prompt text. The action is one of `switched`, `kept`, `hint`, `low-confidence`, `continuation`, `classifier-failed`, `pinned`, `unknown-context`, `vague`, `escalated`, `consulted` or `rerouted`.
+- Every outcome (main loop and subagents) is appended to the decision log in the plugin store (key `router.log`; setting `decisionLog`, default on), newest 200 kept; `/route log` reads it. Entries hold no prompt text. The action is one of `switched`, `kept`, `hint`, `low-confidence`, `continuation`, `classifier-failed`, `pinned`, `unknown-context`, `vague`, `escalated`, `consulted` or `rerouted`; the reasons are listed in [Configuration](CONFIGURATION.md) under `decisionLog`.
+- The orchestrator reminder rides on `prompt.submit` as hidden prompt context, attached to the prompts you send (typed, from Remote Control or from an SDK host) and not to notifications, scheduled or meta prompts. It used to be a system prompt section on `prompt.compose`, but a plugin ordered before NEXUS can consume `prompt.compose` without passing it on, and then the reminder never reached the model. Subagents do not receive it. With `orchestratorReminder` off, no hook is registered.
 
 Each decision carries an `action` (`switched`, `kept`, `hint`, and in `task` mode `escalated` or `vague`), the `contextTokens` and, for a kept decision, the `suggested` model; the HUD copies them into the route trail.
 

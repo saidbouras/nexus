@@ -82,8 +82,8 @@ Full steps: [docs/INSTALL.md](docs/INSTALL.md).
 The default `routeMainLoop` mode is `task`:
 
 1. **Start.** The session starts on the model Claude Code is set to (Sonnet in the quick start).
-2. **Commit.** Vague prompts at the start of a session ("ok", "let's look at this") change nothing. The first clear prompt picks a model, and that model is committed.
-3. **Keep.** While the cache is warm, a lighter or equal model is kept. A heavier one switches only if the context is small (`switchMaxContext`).
+2. **Commit.** Vague prompts at the start of a session ("ok", "let's look at this") commit nothing: the model stays, except that a session on a heavier model than Sonnet moves down to Sonnet, or to a lighter model when the route is confident. The first clear prompt picks a model, and that model is committed.
+3. **Keep.** While the cache is warm, a lighter or equal model is kept. A heavier one switches only if the context is small (`switchMaxContext`). A session on a model lighter than Sonnet moves up to Sonnet instead of staying stuck.
 4. **Escalate.** If a heavier model is needed and switching would drop the cache, the main model keeps running. NEXUS asks it to hand the hard part to the `nexus:frontier` subagent (Opus) or to call `consult`.
 5. **Re-route.** The commitment is dropped after `/clear`, a compaction, a resume, or an idle gap longer than `cacheTtlMinutes`. The next clear prompt can switch freely.
 

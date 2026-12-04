@@ -13,12 +13,16 @@
 // the target's window; decideSwitch); otherwise it keeps the model and its
 // cache, and may attach a hidden note suggesting a subagent, which the router
 // puts on the routed model (delegationHint). `task` (the default since 0.7.0)
-// routes per task, not per prompt (decideTask): a vague prompt keeps the
-// model and commits nothing; the first clear one goes through the adaptive
-// switch rule and commits whatever runs after it; once committed, a lighter
-// route keeps the model (the delegation hint), a heavier one switches while
-// the context is small and otherwise keeps it and attaches the escalation
-// directive (a `nexus:frontier` subagent, or the `consult` tool). A /clear, a
+// routes per task, not per prompt (decideTask): a vague prompt commits
+// nothing, and keeps the model, moves a heavy session down to the
+// `general/medium` model or takes a confident light route (decideVague); the
+// first clear one goes through the adaptive switch rule and commits whatever
+// runs after it; once committed, a lighter route keeps the model (the
+// delegation hint from `hintConfidence`), a heavier one switches while the
+// context is small and otherwise keeps it and attaches the escalation
+// directive (a `nexus:frontier` subagent, or the `consult` tool). Below
+// `switchConfidence` a heavier route moves a session lighter than the
+// `general/medium` model up to it (recoverMedium). A /clear, a
 // resume, a compaction or an idle gap past `cacheTtlMinutes` loses the cache
 // anyway and drops the commitment (`rerouted`). `every-turn` switches on every
 // prompt, the window guard aside; `session-start` classifies the first prompt
@@ -42,7 +46,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, EventResult, Events, On, PluginOptions } from 'claude-code'
 
 import type { RerouteReason, RouteAction, RouterDecision, RouteBackend, RouteDifficulty, RouteLabel, RouteLabels, RouteLogAction, RouteLogEntry } from '../../types'
-import { DIFFICULTIES, FRONTIER_AGENT, LABELS, frontierModel, isDifficulty, isHeavier, isLabel, parseRoutes, readConfig, routeFor, windowFor } from './classify'
+import { DIFFICULTIES, FRONTIER_AGENT, LABELS, frontierModel, isDifficulty, isHeavier, isLabel, modelTier, parseRoutes, readConfig, routeFor, windowFor } from './classify'
 import type { RouteMap, RouterConfig, StepName } from './classify'
 import { OllamaProbe, TimeoutError, TokenCache, isConfigured, jevRoute } from './backends'
 import type { Io, StepState } from './backends'
@@ -166,6 +170,8 @@ export type Router = {
   committed: string | undefined
   /** `task`: after an idle or compact re-route, the next clear prompt's switch is not held back by `switchMaxContext` (the cache is cold). */
   isCacheCold: boolean
+  /** `task`, committed: the delegation hint the last classified prompt got on a lighter route; undefined when it got none. */
+  lastHint: LastHint | undefined
   /** `$.clock.now()` of the main loop's last request; undefined before one (or after an idle re-route). */
   lastMainAt: number | undefined
   /** `nexus:frontier` spawn decisions, and the loops they started: never classified. */
@@ -174,6 +180,9 @@ export type Router = {
 }
 
 export type Pin = { route: RouteLabel; difficulty: RouteDifficulty }
+
+/** A committed-task delegation hint: the model kept and the one it suggested (decideTask, no hint twice in a row). */
+type LastHint = { current: string | undefined; suggested: string }
 
 /** A decision log entry's own fields; `record` adds the time, session, loop and action. */
 type LogFields = Partial<Omit<RouteLogEntry, 'at' | 'session' | 'loop' | 'action'>>
@@ -226,6 +235,7 @@ export function createRouter(options: PluginOptions): Router {
     options: options as Readonly<Record<string, unknown>>,
     committed: undefined,
     isCacheCold: false,
+    lastHint: undefined,
     lastMainAt: undefined,
     frontier: new WeakSet(),
     frontierLoops: new Set(),
@@ -292,17 +302,21 @@ export type HintInput = {
   /** The routed model the switch was held back from. */
   suggested: string
   contextTokens: number
-  reason: Exclude<KeepReason, 'confidence'>
+  /** `vague` (`task` mode): the prompt states no task yet, so nothing is committed; the text names no cache. */
+  reason: Exclude<KeepReason, 'confidence'> | 'vague'
 }
 
 /** The one hidden line attached to a prompt whose switch was held back. Model names and a size only. */
 export function delegationHint(i: HintInput): string {
   const current = i.current ?? 'its current model'
   const ctx = formatTokens(i.contextTokens)
-  const why = i.reason === 'window' ? `because its ${ctx}-token context does not fit ${i.suggested}'s window` : `to keep its ${ctx}-token cache`
+  const stays =
+    i.reason === 'vague'
+      ? `The session runs on ${current} until a prompt states its task. `
+      : `The session stays on ${current} ${i.reason === 'window' ? `because its ${ctx}-token context does not fit ${i.suggested}'s window` : `to keep its ${ctx}-token cache`}. `
   return (
     `NEXUS router: this prompt classified as ${cellName(i.route, i.difficulty)} (${i.confidence.toFixed(2)}). ` +
-    `The session stays on ${current} ${why}. ` +
+    stays +
     `If this is a self-contained sub-task, delegate it to a subagent (orchestrator skill); NEXUS routes the subagent to ${i.suggested}.`
   )
 }
@@ -337,15 +351,15 @@ export function escalationDirective(i: DirectiveInput): string {
 
 /**
  * `task` mode: whether a prompt specifies a task. `specified=clear` at
- * `minConfidence` or more (a missing confidence counts as sure), or code
+ * `clearConfidence` or more (a missing confidence counts as sure), or code
  * evidence (`snippet`, `traceback`). Without labels, or with no `specified`
  * label at all, every classified prompt counts as clear.
  */
-export function isClearPrompt(labels: RouteLabels | undefined, minConfidence: number): boolean {
+export function isClearPrompt(labels: RouteLabels | undefined, clearConfidence: number): boolean {
   if (labels === undefined) return true
   if (labels.evidence === 'snippet' || labels.evidence === 'traceback') return true
   if (labels.specified === undefined) return true
-  return labels.specified === 'clear' && (labels.specifiedConfidence ?? 1) >= minConfidence
+  return labels.specified === 'clear' && (labels.specifiedConfidence ?? 1) >= clearConfidence
 }
 
 function pinDecision(r: Router, pin: Pin): Decision {
@@ -478,6 +492,8 @@ type MainInput = Before & {
   atPrompt: boolean
   /** The switch rule's settings when not the router's own (task: `switchMaxContext` lifted on a cold cache). */
   switchCfg?: SwitchInput['cfg']
+  /** task, committed: the previous prompt's delegation hint, if it got one (not repeated). */
+  lastHint?: LastHint
 }
 
 /**
@@ -493,9 +509,10 @@ type MainInput = Before & {
  * - adaptive / every-turn: decideSwitch on the known size. A switch on an
  *   unknown size defers, then (at the request, still unknown) keeps:
  *   `unknown-context`. A kept route that needs no size (low confidence, the
- *   same model) never waits.
+ *   same model) never waits, except a low-confidence keep that may move a
+ *   light session up (recoverMedium).
  */
-type MainOutcome = { pending: Pending; hint?: string }
+type MainOutcome = { pending: Pending; hint?: string; hinted?: LastHint }
 
 /** What a kept main-loop decision shows: the model kept (and its effort when the loop's last decision set it), the routed one as suggested. */
 function keptShown(i: MainInput, action: RouteAction): Partial<Shown> {
@@ -538,6 +555,10 @@ function decideMain(r: Router, i: MainInput): MainOutcome | 'defer' {
     return { pending: { decision: d, apply: true, shown: { action: verdict.action, ...(ctx ? { contextTokens: ctx.tokens } : {}) }, log } }
   }
   const reason = verdict.reason
+  if (reason === 'confidence') {
+    const recovered = recoverMedium(r, i, fields)
+    if (recovered !== undefined) return recovered
+  }
   // The hint rides on the prompt: a deferred decision, made at the request, can only keep.
   const hintFor = atPrompt && verdict.action === 'hint' && (reason === 'context' || reason === 'window') ? reason : undefined
   const action: RouteAction = hintFor ? 'hint' : 'kept'
@@ -550,21 +571,72 @@ function decideMain(r: Router, i: MainInput): MainOutcome | 'defer' {
   }
 }
 
+/** A main-loop move into the light tier (Haiku): a large conversation is not light work, so a cold cache never lifts `switchMaxContext` for it. */
+const isLightTier = (model: string): boolean => modelTier(model) === 0
+
+/**
+ * The move-up (`switched`, `recover-medium`), the mirror of decideVague's
+ * move-down: the `general/medium` cell (Sonnet by default) is the floor of a
+ * low-confidence keep as it is the ceiling of a vague one. When the main loop
+ * would keep its model only because the route is below `switchConfidence`,
+ * the routed model is heavier than the current one and the current one is
+ * lighter than the medium cell's, the loop moves to that cell, its effort
+ * included. No confidence is asked (the move is to the safe default, not to
+ * the routed cell) and `switchMaxContext` does not gate it (a weak model
+ * stuck on a task costs more than one cache miss); the context must be known
+ * and fit the medium model's window. An unknown context defers at the prompt;
+ * still unknown at the request, the keep stands. Undefined when it does not
+ * apply. The caller commits (`task`).
+ */
+function recoverMedium(r: Router, i: MainInput, fields: LogFields): MainOutcome | 'defer' | undefined {
+  const { decision: d, currentModel, ctx, atPrompt } = i
+  const medium = routeFor(r.routes, 'general', 'medium')
+  if (currentModel === undefined || !isHeavier(d.model, currentModel) || !isHeavier(medium.model, currentModel)) return undefined
+  if (ctx === undefined) return atPrompt ? 'defer' : undefined
+  if (ctx.tokens > windowFor(medium.model, r.cfg)) return undefined
+  return {
+    pending: {
+      decision: { ...d, model: medium.model, effort: medium.effort },
+      apply: true,
+      shown: { action: 'switched', contextTokens: ctx.tokens },
+      log: { action: 'switched', fields: { ...fields, to: medium.model, reason: 'recover-medium' } },
+    },
+  }
+}
+
+/** `task`: the outcome commits the model that runs after it (`commitTo`), the entry and the decision marked `committed`. */
+function committing(out: MainOutcome, currentModel: string | undefined): MainOutcome {
+  const { pending } = out
+  pending.commitTo = pending.apply ? pending.decision.model : (currentModel ?? UNKNOWN_MODEL)
+  pending.shown = { ...pending.shown, committed: true }
+  if (pending.log) pending.log = { ...pending.log, fields: { ...pending.log.fields, committed: true } }
+  return out
+}
+
 /**
  * The `task` mode's decision for one classified prompt (design 0.7.0 §2).
  *
- * - Not committed: a vague prompt (isClearPrompt) keeps the model, logged
- *   `vague`, nothing committed, but only while the conversation is young
- *   (context within `switchMaxContext`): a larger one has its task already
- *   and its follow-ups are not self-contained (Jev reads each prompt alone,
- *   so it calls them vague), so they count as clear. A clear one goes through the adaptive rule
- *   (`switchMaxContext` lifted after an idle or compact re-route, the window
- *   guard kept); whatever runs after it is committed when its turn starts
- *   (`commitTo`), the entry and the decision marked `committed`.
+ * - Not committed: a vague prompt (isClearPrompt, `clearConfidence`)
+ *   commits nothing (decideVague: it may move a heavy session down to the
+ *   `general/medium` model, or attach the delegation hint), but only while
+ *   the conversation is young (context within `switchMaxContext`): a larger
+ *   one has its task already and its follow-ups are not self-contained (Jev
+ *   reads each prompt alone, so it calls them vague), so they count as
+ *   clear. A clear one goes through the adaptive rule
+ *   (`switchMaxContext` lifted after an idle or compact re-route, except for
+ *   a move into the light tier; the window guard kept), the move-up
+ *   (recoverMedium) included; whatever runs after it is committed when its
+ *   turn starts (`commitTo`), the entry and the decision marked `committed`.
  * - Committed: `specified` blocks nothing (a follow-up is vague on its own);
- *   the same model applies (its
- *   effort); a route not heavier (by tier) keeps, with the delegation hint;
- *   a heavier one below `switchConfidence` keeps (`low-confidence`); a heavier
+ *   the same model applies (its effort); a route not heavier (by tier)
+ *   keeps, with the delegation hint at `switchConfidence` or more
+ *   (`hint`, `committed`) and from `hintConfidence` below it
+ *   (`low-confidence`, `hint`), but not when the previous prompt got the
+ *   same hint (`hint-repeat`); under both thresholds it keeps plainly
+ *   (`low-confidence`, `confidence`). A heavier one
+ *   below `switchConfidence` keeps (`low-confidence`), unless the session is
+ *   lighter than the medium cell: it moves up to it and re-commits
+ *   (recoverMedium, `recover-medium`); a heavier
  *   one switches and re-commits while the context is known, ≤
  *   `switchMaxContext` and fits the target's window, else it keeps the model
  *   and attaches the escalation directive (`escalated`), or keeps plainly
@@ -575,31 +647,39 @@ function decideTask(r: Router, i: MainInput): MainOutcome | 'defer' {
   const cfg = r.cfg
   const fields = fieldsOf(d, currentModel, ctx)
   // A conversation past `switchMaxContext` has its task: its follow-ups read as vague to a classifier that sees one prompt.
-  const isClear = isClearPrompt(d.labels, cfg.minConfidence) || (ctx !== undefined && ctx.tokens > cfg.switchMaxContext)
+  const isClear = isClearPrompt(d.labels, cfg.clearConfidence) || (ctx !== undefined && ctx.tokens > cfg.switchMaxContext)
   const keep = (action: RouteAction, log: LogNote): MainOutcome => ({ pending: { decision: d, apply: false, shown: keptShown(i, action), log } })
 
   if (r.committed === undefined) {
-    if (!isClear) return keep('vague', { action: 'vague', fields })
-    const switchCfg = r.isCacheCold ? { ...cfg, switchMaxContext: Number.POSITIVE_INFINITY } : cfg
+    if (!isClear) return decideVague(r, i, fields)
+    const switchCfg = r.isCacheCold && !isLightTier(d.model) ? { ...cfg, switchMaxContext: Number.POSITIVE_INFINITY } : cfg
     const out = decideMain(r, { ...i, mode: 'adaptive', switchCfg })
-    if (out === 'defer') return out
-    const { pending } = out
-    pending.commitTo = pending.apply ? d.model : (currentModel ?? UNKNOWN_MODEL)
-    pending.shown = { ...pending.shown, committed: true }
-    if (pending.log) pending.log = { ...pending.log, fields: { ...pending.log.fields, committed: true } }
-    return out
+    return out === 'defer' ? out : committing(out, currentModel)
   }
 
   if (currentModel !== undefined && d.model === currentModel) {
     return { pending: { decision: d, apply: true, shown: { action: 'kept', ...(ctx ? { contextTokens: ctx.tokens } : {}) }, log: { action: 'kept', fields: { ...fields, reason: 'same-model' } } } }
   }
-  if (d.confidence < cfg.switchConfidence) return keep('kept', { action: 'low-confidence', fields: { ...fields, reason: 'confidence' } })
-  if (!isHeavier(d.model, currentModel)) {
+  const isSure = d.confidence >= cfg.switchConfidence
+  if (!isHeavier(d.model, currentModel) && (isSure || d.confidence >= cfg.hintConfidence)) {
     // Lighter (or no known tier): the commitment holds; a subagent may still take the routed model.
-    const isHint = atPrompt && cfg.delegationHint
-    const out = keep(isHint ? 'hint' : 'kept', { action: isHint ? 'hint' : 'kept', fields: { ...fields, reason: 'committed' } })
-    if (!isHint) return out
-    return { ...out, hint: delegationHint({ route: d.route, difficulty: d.difficulty, confidence: d.confidence, current: currentModel, suggested: d.model, contextTokens: ctx?.tokens ?? 0, reason: 'context' }) }
+    const keptAs: RouteLogAction = isSure ? 'kept' : 'low-confidence'
+    if (!atPrompt || !cfg.delegationHint) return keep('kept', { action: keptAs, fields: { ...fields, reason: isSure ? 'committed' : 'confidence' } })
+    // The previous prompt got this very hint: once is enough.
+    // A run of prompts that would get the same hint shows it once: the repeat keeps lastHint.
+    if (i.lastHint?.suggested === d.model && i.lastHint.current === currentModel) return { ...keep('kept', { action: keptAs, fields: { ...fields, reason: 'hint-repeat' } }), hinted: i.lastHint }
+    const out = keep('hint', { action: isSure ? 'hint' : 'low-confidence', fields: { ...fields, reason: isSure ? 'committed' : 'hint' } })
+    return {
+      ...out,
+      hint: delegationHint({ route: d.route, difficulty: d.difficulty, confidence: d.confidence, current: currentModel, suggested: d.model, contextTokens: ctx?.tokens ?? 0, reason: 'context' }),
+      hinted: { current: currentModel, suggested: d.model },
+    }
+  }
+  if (!isSure) {
+    const recovered = recoverMedium(r, i, fields)
+    if (recovered === 'defer') return recovered
+    if (recovered !== undefined) return committing(recovered, currentModel)
+    return keep('kept', { action: 'low-confidence', fields: { ...fields, reason: 'confidence' } })
   }
   const fits = ctx !== undefined && ctx.tokens <= windowFor(d.model, cfg)
   if (fits && ctx.tokens <= cfg.switchMaxContext) {
@@ -621,6 +701,67 @@ function decideTask(r: Router, i: MainInput): MainOutcome | 'defer' {
   }
 }
 
+/**
+ * `task`, not committed, a vague prompt (decideTask): nothing is committed,
+ * the next clear prompt still decides. These may happen first:
+ *
+ * - The move-down (`switched`, `start-medium`): a session on a model heavier
+ *   than the `general/medium` cell's (Sonnet by default) moves to that cell,
+ *   its effort included, when the routed model is not heavier than it and
+ *   the context is known, within `switchMaxContext` (lifted on a cold cache)
+ *   and within that model's window. No confidence is asked: the move is to
+ *   the safe default, not to the routed cell. An unknown context, or an
+ *   unknown model (the session's first request names it), defers at the
+ *   prompt; a context still unknown at the request keeps (`unknown-context`).
+ * - The move to a light cell (`switched`, `start-light`): a route lighter
+ *   than the `general/medium` cell and than the session's model, at
+ *   `switchConfidence` or more, takes the routed cell itself (effort
+ *   included) under the same conditions, except that `switchMaxContext` is
+ *   never lifted (a large conversation is not light work). Otherwise the
+ *   move-down may still apply.
+ * - The delegation hint (`delegationHint` on, at the prompt only): when the
+ *   routed model is lighter than the one that runs after the decision. With
+ *   the model kept it is logged `vague` (`hint`); a move-down keeps its
+ *   `start-medium` and the hint rides along.
+ *
+ * Otherwise the model is kept, logged `vague`.
+ */
+function decideVague(r: Router, i: MainInput, fields: LogFields): MainOutcome | 'defer' {
+  const { decision: d, currentModel, ctx, atPrompt } = i
+  const cfg = r.cfg
+  const medium = routeFor(r.routes, 'general', 'medium')
+  const fitsMedium = !isHeavier(d.model, medium.model)
+  // The model before the first request is unknown when the engine names none: that request names it.
+  if (atPrompt && currentModel === undefined && fitsMedium) return 'defer'
+  const canMove = currentModel !== undefined && isHeavier(currentModel, medium.model) && fitsMedium
+  // A confident route lighter than the medium cell (and than the session's model) takes its own cell.
+  const canLight = currentModel !== undefined && d.confidence >= cfg.switchConfidence && isHeavier(medium.model, d.model) && isHeavier(currentModel, d.model)
+  if ((canMove || canLight) && ctx === undefined) {
+    if (atPrompt) return 'defer'
+    return { pending: { decision: d, apply: false, shown: keptShown(i, 'vague'), log: { action: 'unknown-context', fields } } }
+  }
+  // Into the light tier the real `switchMaxContext` holds, cold cache or not.
+  if (canLight && ctx !== undefined && ctx.tokens <= cfg.switchMaxContext && ctx.tokens <= windowFor(d.model, cfg)) {
+    return { pending: { decision: d, apply: true, shown: { action: 'switched', contextTokens: ctx.tokens }, log: { action: 'switched', fields: { ...fields, reason: 'start-light' } } } }
+  }
+  const maxContext = r.isCacheCold ? Number.POSITIVE_INFINITY : cfg.switchMaxContext
+  const moved = canMove && ctx !== undefined && ctx.tokens <= maxContext && ctx.tokens <= windowFor(medium.model, cfg) ? ctx : undefined
+  const runs = moved ? medium.model : currentModel
+  const hint =
+    atPrompt && cfg.delegationHint && runs !== undefined && isHeavier(runs, d.model)
+      ? delegationHint({ route: d.route, difficulty: d.difficulty, confidence: d.confidence, current: runs, suggested: d.model, contextTokens: ctx?.tokens ?? 0, reason: 'vague' })
+      : undefined
+  const pending: Pending = moved
+    ? {
+        decision: { ...d, model: medium.model, effort: medium.effort },
+        apply: true,
+        shown: { action: 'switched', contextTokens: moved.tokens },
+        log: { action: 'switched', fields: { ...fields, to: medium.model, reason: 'start-medium' } },
+      }
+    : { decision: d, apply: false, shown: keptShown(i, 'vague'), log: { action: 'vague', fields: hint ? { ...fields, reason: 'hint' } : fields } }
+  return hint ? { pending, hint } : { pending }
+}
+
 /** Takes a pending decision's commitment (`task`), once its turn starts. */
 function commit(r: Router, pending: Pending): void {
   if (pending.commitTo === undefined) return
@@ -637,6 +778,7 @@ function commit(r: Router, pending: Pending): void {
 async function reroute($: EngineInterface, r: Router, reason: RerouteReason): Promise<void> {
   const was = r.committed
   r.committed = undefined
+  r.lastHint = undefined
   if (reason === 'idle' || reason === 'compact') r.isCacheCold = true
   if (was !== undefined && r.cfg.routeMainLoop === 'task') {
     await record($, r, 'main', 'rerouted', { reason, from: was === UNKNOWN_MODEL ? r.mainModel : was, ctx: r.contextKnown ? r.contextTokens : undefined })
@@ -701,6 +843,9 @@ async function routerPrompt($: EngineInterface, r: Router, e: PromptSubmitIn): P
   if (mode === 'session-start' && (r.mainDecision || r.mainHeld)) return undefined
   if (!(await read($, isEnabled))) return undefined
   if (mode === 'task') await checkIdle($, r)
+  // A hint is not repeated while the prompts keep asking for it; any other outcome clears it.
+  const lastHint = r.lastHint
+  r.lastHint = undefined
   const previous = r.byLoop.get('main')
   if (r.cfg.continuationSkip && isContinuation(e.text, r.cfg.continuationPhrases)) {
     r.skipped++
@@ -716,12 +861,13 @@ async function routerPrompt($: EngineInterface, r: Router, e: PromptSubmitIn): P
     return undefined
   }
   const ctx = await readContext($, r)
-  const out = decideMain(r, { decision: d, mode, currentModel, previous, ctx, atPrompt: true })
+  const out = decideMain(r, { decision: d, mode, currentModel, previous, ctx, atPrompt: true, lastHint })
   if (out === 'defer') {
     r.pending = { decision: d, apply: false, shown: {}, defer: { currentModel, previous } }
     return undefined
   }
   r.pending = out.pending
+  r.lastHint = out.hinted
   return out.hint
 }
 
@@ -969,6 +1115,7 @@ function forget(r: Router, reason: string): void {
   r.consent.reset()
   r.committed = undefined
   r.isCacheCold = false
+  r.lastHint = undefined
   r.lastMainAt = undefined
   r.frontierLoops.clear()
 }

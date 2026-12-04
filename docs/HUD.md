@@ -63,16 +63,16 @@ Before any activity the pane shows `standing by · no activity yet`.
 | `ctx 150k` | The main loop's context size in tokens when the decision was made. The router compares it with `switchMaxContext`. |
 | `escalated → opus 5.5` | `task` mode: a heavier model was needed but switching would drop the prompt cache. The model was kept and Claude was told to hand the hard part to the `nexus:frontier` subagent, or to call `consult`. |
 | `hint opus 5.5` | The model was kept and a one-line hidden note suggests a subagent for self-contained work. The router puts that subagent on the model named here. |
-| `vague` | `task` mode: the prompt did not state a task, so the model stays and nothing is committed. |
+| `vague` | `task` mode: the prompt did not state a task, so nothing is committed. The model stays, and a delegation hint may be added. |
 | `commit` | `task` mode: this decision committed the session's model. |
-| `switched` | The main model switched to the routed one. It appears after the loop name, with the context size. |
+| `switched` | The main model switched to the routed one. It appears after the loop name, with the context size. In `task` mode, `switched` without `commit` on a vague prompt is the move down from a heavier session model to the medium model, or to a lighter one when the route is confident; nothing is committed. `switched · commit` can also be the move up from a model lighter than the medium model. |
 | `conf ████▏ 0.82` | The decision's confidence, from 0 to 1: the lower of the category's and the difficulty's confidence. Values below 0.6 are drawn in the warning color. |
 | `jev` | What decided: `jev`, `haiku`, `local`, `pin` for `/route pin`, or `frontier` for a `nexus:frontier` subagent (put on the frontier model without a classifier call). |
 | `@main` | The loop the decision applies to: `main`, or the name of a subagent. |
 | `now` | The age of the decision (`now`, `12s ago`, `3m ago`). |
 | `◆◆◇◆…` | The last decisions, up to 12, oldest on the left, each in its model's color. A solid `◆` is a decision at 0.6 confidence or more, a hollow `◇` one below. The number of marks depends on the room left. |
 
-How `switchConfidence`, `switchMaxContext` and `minConfidence` decide these outcomes: [Main-loop routing and the prompt cache](CONFIGURATION.md#main-loop-routing-and-the-prompt-cache).
+How `switchConfidence`, `hintConfidence`, `switchMaxContext`, `minConfidence` and `clearConfidence` decide these outcomes: [Main-loop routing and the prompt cache](CONFIGURATION.md#main-loop-routing-and-the-prompt-cache).
 
 On a narrow terminal the line drops its less important parts first (the difficulty, then the backend, the effort, the age, the loop and the context size), and keeps the category, the model and the `kept`, `hint` or `escalated` words. Subagent decisions, `session-start` decisions and pinned routes show no action word.
 
@@ -85,9 +85,10 @@ On a narrow terminal the line drops its less important parts first (the difficul
 | `reasoning/high → kept ▌ sonnet 5.5 · ctx 150k · escalated → opus 5.5` | `task` mode: the model was kept to protect the prompt cache, and Claude was told to hand the hard part to `nexus:frontier`. |
 | `fast/low → kept ▌ sonnet 5.5 · ctx 150k · hint haiku 5.5` | The model was kept, and the delegation note suggests a lighter subagent. |
 | `general/low → kept ▌ sonnet 5.5 · ctx 2.1k · vague` | `task` mode: the prompt stated no task, so nothing was committed. |
+| `general/low → ▌ sonnet 5.5 · ctx 3.0k · switched` | `task` mode: the session started on Opus and the prompt stated no task. The model moved down to the medium model (Sonnet) and nothing was committed. |
 | `coding/medium → kept ▌ sonnet 5.5 · ctx 150k   conf … 0.55` | The model was kept because the confidence was below `switchConfidence`. No note was added. |
 
-`/route log` lists the same outcomes as `switched`, `kept`, `hint`, `escalated`, `vague` and `low-confidence`, with `commit` on the committing entry. See [`/route` in detail](USAGE.md#route-in-detail).
+`/route log` lists the same outcomes as `switched`, `kept`, `hint`, `escalated`, `vague` and `low-confidence`, with `commit` on the committing entry (a `switched` entry with the reason `start-medium` or `start-light` has no `commit`; one with `recover-medium` does). See [`/route` in detail](USAGE.md#route-in-detail).
 
 ## The one-line form
 

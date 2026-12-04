@@ -500,11 +500,16 @@ export type RouterConfig = {
   jevApiKeyEnv: string
   haikuModel: string
   localModel: string
+  /** Below it the route falls back to `general` and the difficulty to `medium` (applyConfidence). */
   minConfidence: number
+  /** task: the minimum `specified=clear` probability for a prompt to count as clear (isClearPrompt). */
+  clearConfidence: number
   /** 0: each step's own default (DEFAULT_TIMEOUT_MS). */
   timeoutMs: number
   /** adaptive/task: the minimum confidence to switch the main-loop model. */
   switchConfidence: number
+  /** task, committed: the minimum confidence for the delegation hint on a lighter route (below `switchConfidence`; decideTask). */
+  hintConfidence: number
   /** adaptive/task: the largest main-loop context (tokens) at which it may switch. */
   switchMaxContext: number
   /** adaptive/every-turn/task: attach a delegation note when a switch to a lighter model is held back. */
@@ -571,6 +576,9 @@ export function windowFor(model: string, cfg: Pick<RouterConfig, 'contextWindows
   return model.includes('[1m]') ? WINDOW_1M : WINDOW_DEFAULT
 }
 
+/** `cacheTtlMinutes` when unset or invalid: the default 5-minute prompt cache. */
+export const DEFAULT_CACHE_TTL_MINUTES = 5
+
 export function readConfig(options: Readonly<Record<string, unknown>>): RouterConfig {
   const str = (k: string, d: string) => (typeof options[k] === 'string' && (options[k] as string).trim() !== '' ? (options[k] as string).trim() : d)
   const num = (k: string, d: number) => (typeof options[k] === 'number' && Number.isFinite(options[k]) ? (options[k] as number) : d)
@@ -591,8 +599,10 @@ export function readConfig(options: Readonly<Record<string, unknown>>): RouterCo
     haikuModel: str('haikuModel', PROFILE_HAIKU[profile]),
     localModel: str('localModel', 'qwen3.6:35b-a3b'),
     minConfidence: num('minConfidence', 0.6),
+    clearConfidence: num('clearConfidence', 0.5),
     timeoutMs: num('timeoutMs', 0),
     switchConfidence: num('switchConfidence', 0.75),
+    hintConfidence: num('hintConfidence', 0.6),
     switchMaxContext: num('switchMaxContext', 50_000),
     delegationHint: typeof options.delegationHint === 'boolean' ? options.delegationHint : true,
     contextWindows: parseContextWindows(options.contextWindows),
@@ -602,7 +612,7 @@ export function readConfig(options: Readonly<Record<string, unknown>>): RouterCo
     labels: typeof options.labels === 'boolean' ? options.labels : true,
     escalation: typeof options.escalation === 'boolean' ? options.escalation : true,
     consultMax: Math.max(0, Math.floor(num('consultMax', 5))),
-    cacheTtlMinutes: num('cacheTtlMinutes', 5) > 0 ? num('cacheTtlMinutes', 5) : 5,
+    cacheTtlMinutes: num('cacheTtlMinutes', DEFAULT_CACHE_TTL_MINUTES) > 0 ? num('cacheTtlMinutes', DEFAULT_CACHE_TTL_MINUTES) : DEFAULT_CACHE_TTL_MINUTES,
   }
 }
 
