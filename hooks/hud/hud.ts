@@ -1,6 +1,6 @@
 // Pure render helpers for the NEXUS dashboard: no `$`, no state, unit-tested.
 
-import type { Loop, RouteMark, ToolRun } from '../../types'
+import type { Loop, PlanWindow, RouteMark, ToolRun } from '../../types'
 
 // ---------- palette ----------
 
@@ -480,3 +480,69 @@ export const fmtAgo = (ms: number): string =>
       : ms < 3_600_000
         ? `${Math.floor(ms / 60_000)}m ago`
         : `${Math.floor(ms / 3_600_000)}h ago`
+
+// ---------- plan usage (the Claude subscription's limit windows) ----------
+
+const PLAN_KINDS: readonly PlanWindow['kind'][] = ['five_hour', 'seven_day']
+
+/**
+ * The plan windows of the engine's `rateLimits` (`five_hour`, `seven_day`),
+ * 5h first; anything else (a gateway's `spend_limit`) and malformed entries
+ * are left out, so the list is empty off a subscription.
+ */
+export const toPlanWindows = (raw: unknown): PlanWindow[] => {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const out: PlanWindow[] = []
+  for (const kind of PLAN_KINDS) {
+    const r = raw.find((x): x is { kind: string; percentUsed: number; resetsAt?: unknown } =>
+      typeof x === 'object' && x !== null && (x as { kind?: unknown }).kind === kind,
+    )
+    if (r === undefined || typeof r.percentUsed !== 'number' || !Number.isFinite(r.percentUsed)) {
+      continue
+    }
+    // an ISO date, or epoch seconds or milliseconds
+    const at =
+      typeof r.resetsAt === 'string'
+        ? Date.parse(r.resetsAt)
+        : typeof r.resetsAt === 'number'
+          ? r.resetsAt < 1e12
+            ? r.resetsAt * 1000
+            : r.resetsAt
+          : NaN
+    out.push({ kind, percentUsed: Math.max(0, r.percentUsed), ...(Number.isFinite(at) ? { resetsAt: at } : {}) })
+  }
+  return out
+}
+
+/** Same windows, same figures: no redraw for a reading that changed nothing. */
+export const samePlan = (a: readonly PlanWindow[], b: readonly PlanWindow[]): boolean =>
+  a.length === b.length &&
+  a.every((w, i) => w.kind === b[i]?.kind && w.percentUsed === b[i]?.percentUsed && w.resetsAt === b[i]?.resetsAt)
+
+/** `5h`, `7d`. */
+export const planLabel = (kind: PlanWindow['kind']): string => (kind === 'five_hour' ? '5h' : '7d')
+
+/** The window's use now: 0 once its reset time has passed (the next response brings the new figure). */
+export const planUsed = (w: PlanWindow, now: number): number =>
+  w.resetsAt !== undefined && w.resetsAt <= now ? 0 : w.percentUsed
+
+/** `23%`; one decimal is dropped, as `pct` does. */
+export const fmtPlan = (percent: number): string => `${Math.round(Math.max(0, percent))}%`
+
+/** Time left until a reset, coarse: `45m`, `2h14`, `3d04`; `—` when unknown or past. */
+export const fmtReset = (resetsAt: number | undefined, now: number): string => {
+  if (resetsAt === undefined || !Number.isFinite(resetsAt) || resetsAt <= now) {
+    return '—'
+  }
+  const m = Math.ceil((resetsAt - now) / 60_000)
+  if (m < 60) {
+    return `${m}m`
+  }
+  const h = Math.floor(m / 60)
+  if (h < 24) {
+    return `${h}h${String(m % 60).padStart(2, '0')}`
+  }
+  return `${Math.floor(h / 24)}d${String(h % 24).padStart(2, '0')}`
+}

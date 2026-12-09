@@ -255,6 +255,20 @@ export type RouteMark = {
   committed?: boolean
 }
 
+/**
+ * One window of the Claude subscription's usage limits, as the engine's
+ * `rateLimits` reported it (`$.session.usage()`, `session.measure`). Only the
+ * plan windows are kept: none off a subscription (API key, gateway).
+ */
+export type PlanWindow = {
+  /** `five_hour` or `seven_day` */
+  kind: 'five_hour' | 'seven_day'
+  /** 0 to 100 */
+  percentUsed: number
+  /** `Date.parse` ms of the reset; absent when the engine gave none */
+  resetsAt?: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     nexus: {
@@ -279,6 +293,8 @@ declare module 'claude-code' {
       tick: number
       /** the router's latest decisions, oldest first, at most 12 */
       routes: RouteMark[]
+      /** hud: the subscription's usage windows (5h first), empty off a subscription */
+      planLimits: PlanWindow[]
     }
   }
 }

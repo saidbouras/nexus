@@ -62,6 +62,7 @@ const drive = async ($: Engine, on: On, held?: Promise<void>) => {
   on('ui.status', async () => ({ value: undefined }))
   on('ui.render', async () => ({ type: 'Box', props: {}, children: [] }))
   on('ui.close', async () => ({ value: undefined }))
+  on('session.measure', async (_$, e) => ({ changed: e.changed }))
   on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', async (_$, e) => ({ text: e.answer }))
   let n = 0
@@ -977,4 +978,67 @@ test('stall watch: a silent subagent gets one message to its main session, again
   await clock.advance(2 * 60_000)
   expect(sent).toHaveLength(3)
   expect(sent[2]).toContain('"Write tests" (a2)')
+})
+
+// The engine's `rateLimits` on a subscription: 5h at 23.5% (reset in 2h14), 7d at 91%.
+const measurePlan = async ($: Engine, now: number) => {
+  await $.session.measure({
+    context: { window: 200_000 },
+    rateLimits: [
+      { kind: 'five_hour', percentUsed: 23.5, resetsAt: new Date(now + (2 * 60 + 14) * 60_000).toISOString() },
+      { kind: 'seven_day', percentUsed: 91 },
+    ],
+    changed: ['rateLimits'],
+  } as never)
+}
+
+test('plan: a subscription shows in the band header, on its own row under the pane header, and as a collapsed segment', async ($, on) => {
+  const clock = await drive($, on)
+  await measurePlan($, clock.now())
+  for (const cols of [80, 120, 200] as const) {
+    const ui = await mountBand($, cols)
+    for (const l of snapshot(await ui.drawn())) {
+      expect(l.length).toBe(cols - 1)
+    }
+    console.log(`\n── band with a plan at ${cols} columns ──\n${snapshot(await ui.drawn()).slice(0, 3).join('\n')}`)
+    // the plan shows once, in the header: no KPI tile
+    expect(await ui.find({ key: 'kpi-plan' })).toBeUndefined()
+    // in the header: the percentages and the time left before each reset; no row of its own
+    expect(await textOf(ui, 'h-plan')).toBe('5h 24% ↻2h14 · 7d 91% ↻—')
+    expect(await ui.find({ key: 'plan' })).toBeUndefined()
+    await ui.unmount()
+  }
+
+  await $.command.run({ command: 'workflow', args: 'collapse' } as never)
+  const line = await mountBand($, 160)
+  expect(await textOf(line, 'c-plan')).toBe('plan 24%·91%')
+  await line.unmount()
+
+  const pane = await $.ui.mount({ plugin: 'nexus', surface: 'terminal', ...PANE })
+  const lines = snapshot(await pane.drawn())
+  console.log(`\n── pane with a plan ──\n${lines.join('\n')}`)
+  // the pane: a second line, the header keeps to itself
+  expect(lines[1]?.trimEnd()).toBe('PLAN  5h 24% ↻2h14 · 7d 91% ↻—')
+  expect(lines[0]).not.toContain('5h')
+  await pane.unmount()
+})
+
+test('plan: off a subscription (no window, or a gateway spend limit) nothing is drawn', async ($, on) => {
+  await drive($, on)
+  await $.session.measure({
+    context: { window: 200_000 },
+    rateLimits: [{ kind: 'spend_limit', percentUsed: 40 }],
+    changed: ['rateLimits'],
+  } as never)
+  const ui = await mountBand($, 200)
+  expect(await ui.find({ key: 'kpi-plan' })).toBeUndefined()
+  expect(await ui.find({ key: 'h-plan' })).toBeUndefined()
+  await ui.unmount()
+  await $.command.run({ command: 'workflow', args: 'collapse' } as never)
+  const line = await mountBand($, 200)
+  expect(await line.find({ key: 'c-plan' })).toBeUndefined()
+  await line.unmount()
+  const pane = await $.ui.mount({ plugin: 'nexus', surface: 'terminal', ...PANE })
+  expect(await pane.find({ key: 'h-plan' })).toBeUndefined()
+  await pane.unmount()
 })

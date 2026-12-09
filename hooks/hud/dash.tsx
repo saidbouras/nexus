@@ -2,7 +2,7 @@
 // column lines up on any surface. No `$`, no state: the caller hands in a Ctx.
 import type { BoxProps, ButtonProps, ElementConstructor, RenderElement, TextProps } from 'claude-code'
 
-import type { ChartGroup, ChartMetric, Loop, ModelUse, RouteMark, Step, ToolRun } from '../../types'
+import type { ChartGroup, ChartMetric, Loop, ModelUse, PlanWindow, RouteMark, Step, ToolRun } from '../../types'
 import {
   cacheRate,
   clip,
@@ -11,12 +11,16 @@ import {
   fitCount,
   fmtAgo,
   fmtDur,
+  fmtPlan,
+  fmtReset,
   fmtTokens,
   hbar,
   kpiTiles,
   LOW_CONFIDENCE,
   modelSlot,
   pct,
+  planLabel,
+  planUsed,
   prettyModel,
   seriesColor,
   spinner,
@@ -50,6 +54,8 @@ export type Ctx = {
   route: Route | null
   /** the recent decisions, oldest first, the latest included */
   routes: readonly Route[]
+  /** the subscription's usage windows, 5h first; empty off a subscription (nothing is drawn) */
+  plan: readonly PlanWindow[]
   setMetric: (m: ChartMetric) => unknown
   setGroup: (g: ChartGroup) => unknown
 }
@@ -211,8 +217,9 @@ export const rule = (el: El, c: Ctx, key: string, width: number) =>
 
 type HeaderButtons = { collapse?: () => unknown; hide?: () => unknown }
 
-/** `NEXUS  ● ENGAGED   uptime 2m14s` … `Tokens│Steps│Spend   by agent│by model   collapse  hide`. */
-export const header = (el: El, c: Ctx, t: Totals, width: number, buttons: HeaderButtons) => {
+/** `NEXUS  ● ENGAGED   uptime 2m14s Usage Plan` … `Tokens│Steps│Spend   by agent│by model   collapse  hide`. */
+// `withPlan`: the band carries the plan here; the pane gives it a row of its own (planRow).
+export const header = (el: El, c: Ctx, t: Totals, width: number, buttons: HeaderButtons, withPlan = true) => {
   const wide = width >= WIDE
   const pulse = t.isRunning ? (c.frame % 2 === 0 ? '●' : '○') : '●'
   const left: Part[] = [
@@ -279,12 +286,19 @@ export const header = (el: El, c: Ctx, t: Totals, width: number, buttons: Header
       : []),
   ]
   let right: Part[] = [...metricParts, pad(3), ...groupParts, ...actions]
-  let l = left
-  if (widthOf(l) + widthOf(right) + 1 > width) {
-    l = left.slice(0, 3) // drop the uptime
-  }
-  if (widthOf(l) + widthOf(right) + 1 > width) {
+  const fits = (l: Part[]) => widthOf(l) + widthOf(right) + 1 <= width
+  // The plan rides on the header, no row of its own; it gives way last, its resets first.
+  const plan = (resets: boolean): Part[] => (withPlan && c.plan.length > 0 ? [pad(3), planPart(c, resets)] : [])
+  const base = left.slice(0, 3)
+  const tries = [
+    [...left, ...plan(true)],
+    [...base, ...plan(true)],
+    [...base, ...plan(false)],
+  ]
+  let l = tries.find(fits)
+  if (l === undefined) {
     right = [...metricParts, ...actions]
+    l = tries.find(fits) ?? base
   }
   return drawLine(el, 'header', [...l, pad(width - widthOf(l) - widthOf(right)), ...right])
 }
@@ -949,6 +963,22 @@ export const collapsedLine = (el: El, c: Ctx, t: Totals, width: number, expand: 
           },
         ]
       : []),
+    ...(c.plan.length > 0
+      ? [
+          {
+            key: 'c-plan',
+            segs: [
+              { text: 'plan ', color: c.p.faint },
+              ...c.plan.flatMap((w, i): Seg[] => {
+                return [
+                  ...(i > 0 ? [{ text: '·', color: c.p.faint }] : []),
+                  { text: fmtPlan(planUsed(w, c.now)), color: c.p.text },
+                ]
+              }),
+            ],
+          },
+        ]
+      : []),
     {
       key: 'c-time',
       segs: [
@@ -986,4 +1016,29 @@ export const collapsedLine = (el: El, c: Ctx, t: Totals, width: number, expand: 
     parts.push(s)
   })
   return drawLine(el, 'band-line', [...parts, ...buttons])
+}
+
+/**
+ * The plan in the header: each window's use and the time left before its reset,
+ * `5h 24% ↻2h14 · 7d 91% ↻3d04`; without the resets where they do not fit.
+ */
+const planPart = (c: Ctx, resets: boolean): Part => ({
+  key: 'h-plan',
+  segs: [
+    ...c.plan.flatMap((w, i): Seg[] => [
+      ...(i > 0 ? [{ text: ' · ', color: c.p.faint }] : []),
+      { text: `${planLabel(w.kind)} `, color: c.p.muted },
+      { text: fmtPlan(planUsed(w, c.now)), color: c.p.text, bold: true },
+      ...(resets ? [{ text: ` ↻${fmtReset(w.resetsAt, c.now)}`, color: c.p.faint }] : []),
+    ]),
+  ],
+})
+
+/** The pane's plan row, under the header: `PLAN  5h 24% ↻2h14 · 7d 91% ↻3d04`, padded to `width`. */
+export const planRow = (el: El, c: Ctx, width: number) => {
+  const head: Part = { text: 'PLAN  ', color: c.p.muted }
+  const full = planPart(c, true)
+  const part = widthOf([head, full]) <= width ? full : planPart(c, false)
+  const rest = width - widthOf([head, part])
+  return drawLine(el, 'plan', rest > 0 ? [head, part, pad(rest)] : [head, part])
 }
