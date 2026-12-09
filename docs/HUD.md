@@ -96,7 +96,19 @@ With `/workflow collapse` the band becomes one line:
 
 `NEXUS ● ENGAGED │ → kept sonnet 5.5 · hint opus 5.5 ◆◆◆◆ │ tok 112k │ cache 77% │ agents 2/3 │ $0.69 │ ⏱ 1m10s`
 
-It shows the state, the latest route with up to four trail marks, total tokens, cache hit, live and total agents, estimated spend and elapsed time. The route is left out when the line is too narrow for it. `expand` and `hide` are buttons at the right end.
+It shows the state, the latest route with up to four trail marks, total tokens, cache hit, live and total agents, estimated spend, the plan usage on a subscription (`plan 24%·91%`) and elapsed time. The route is left out when the line is too narrow for it. `expand` and `hide` are buttons at the right end.
+
+## Plan usage
+
+On a Claude subscription (Pro, Max, Team, Enterprise), the HUD shows how much of the plan's usage windows is used: the 5-hour window and the weekly one. The figures are the ones Claude Code itself reads from the API responses (the same as its status line), so they appear after the first response and move with each whole point.
+
+- **Band (expanded):** in the header, after the uptime, each window's percentage and the time left before its reset: `5h 24% ↻2h14 · 7d 91% ↻3d04`. No row of its own. Where the header is short of room, the uptime goes first, then the resets.
+- **Pane:** a second line under the header, `PLAN  5h 24% ↻2h14 · 7d 91% ↻3d04`; the resets are dropped where they do not fit.
+- **One-line form and status line:** `plan 24%·91%`, and `5h 24% 7d 91%` at the end of the status line.
+
+A window whose reset time has passed reads `0%` until the next response brings the new figure.
+
+With an API key, a Databricks gateway or any other setup without a subscription, Claude Code reports no plan window, and the HUD draws nothing for it. A gateway's spend limit is not shown.
 
 ## Stall alert
 

@@ -10,6 +10,8 @@ import {
   fitCount,
   fmtAgo,
   fmtDur,
+  fmtPlan,
+  fmtReset,
   fmtTokens,
   hbar,
   isTruecolor,
@@ -18,14 +20,17 @@ import {
   modelSlot,
   palette,
   pct,
+  planUsed,
   prettyModel,
   pushRoute,
+  samePlan,
   shortTool,
   spinner,
   stackedColumns,
   table,
   toMark,
   toolSummary,
+  toPlanWindows,
 } from './hud'
 import type { Loop, ToolRun } from '../../types'
 
@@ -306,4 +311,59 @@ describe('hud: stalled subagents', () => {
     expect(text).toContain('still running execute_terminal_command')
     expect(text).toContain('SendMessage')
   })
+})
+
+describe('hud: plan usage', () => {
+  test('toPlanWindows keeps the plan windows, 5h first, and drops the rest', async () => {
+    const at = '2026-11-30T12:00:00Z'
+    expect(
+      toPlanWindows([
+        { kind: 'seven_day', percentUsed: 41 },
+        { kind: 'spend_limit', percentUsed: 12 },
+        { kind: 'five_hour', percentUsed: 23.5, resetsAt: at },
+      ]),
+    ).toEqual([
+      { kind: 'five_hour', percentUsed: 23.5, resetsAt: Date.parse(at) },
+      { kind: 'seven_day', percentUsed: 41 },
+    ])
+    // off a subscription: nothing, so nothing is drawn
+    expect(toPlanWindows([])).toEqual([])
+    expect(toPlanWindows([{ kind: 'spend_limit', percentUsed: 80 }])).toEqual([])
+    expect(toPlanWindows(undefined)).toEqual([])
+    // a reset given as epoch seconds or milliseconds
+    expect(toPlanWindows([{ kind: 'five_hour', percentUsed: 5, resetsAt: 1_800_000_000 }])).toEqual([
+      { kind: 'five_hour', percentUsed: 5, resetsAt: 1_800_000_000_000 },
+    ])
+    expect(toPlanWindows([{ kind: 'seven_day', percentUsed: 5, resetsAt: 1_800_000_000_000 }])).toEqual([
+      { kind: 'seven_day', percentUsed: 5, resetsAt: 1_800_000_000_000 },
+    ])
+    expect(toPlanWindows([{ kind: 'five_hour', percentUsed: 'x' }, null, { kind: 'seven_day', percentUsed: 3, resetsAt: 'nope' }])).toEqual([
+      { kind: 'seven_day', percentUsed: 3 },
+    ])
+  })
+
+  test('samePlan compares kinds, figures and resets', async () => {
+    const a = [{ kind: 'five_hour' as const, percentUsed: 10, resetsAt: 5 }]
+    expect(samePlan(a, [{ kind: 'five_hour', percentUsed: 10, resetsAt: 5 }])).toBe(true)
+    expect(samePlan(a, [{ kind: 'five_hour', percentUsed: 11, resetsAt: 5 }])).toBe(false)
+    expect(samePlan(a, [])).toBe(false)
+  })
+
+  test('a window past its reset reads 0 until the next figure', async () => {
+    expect(planUsed({ kind: 'five_hour', percentUsed: 80, resetsAt: 1_000 }, 999)).toBe(80)
+    expect(planUsed({ kind: 'five_hour', percentUsed: 80, resetsAt: 1_000 }, 1_000)).toBe(0)
+    expect(planUsed({ kind: 'seven_day', percentUsed: 80 }, 1e12)).toBe(80)
+  })
+
+  test('fmtPlan and fmtReset', async () => {
+    expect(fmtPlan(23.5)).toBe('24%')
+    expect(fmtPlan(-1)).toBe('0%')
+    expect(fmtReset(undefined, 0)).toBe('—')
+    expect(fmtReset(10, 10)).toBe('—')
+    expect(fmtReset(45 * 60_000, 0)).toBe('45m')
+    expect(fmtReset(30_000, 0)).toBe('1m')
+    expect(fmtReset((2 * 60 + 14) * 60_000, 0)).toBe('2h14')
+    expect(fmtReset((3 * 24 + 4) * 3_600_000, 0)).toBe('3d04')
+  })
+
 })

@@ -4,6 +4,9 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Added
+- HUD: plan usage on a Claude subscription (Pro, Max, Team, Enterprise). The 5-hour and weekly windows show with the time left before each reset in the band header (`5h 24% ↻2h14 · 7d 91% ↻3d04`), on a `PLAN` row under the pane header, as `plan 24%·91%` in the one-line form, and at the end of the status line. The figures are the ones Claude Code reads from the API responses, so they appear after the first response. With an API key or a gateway nothing is drawn, and a gateway's spend limit is not shown. See [docs/HUD.md](docs/HUD.md#plan-usage).
+
 ## [1.1.0] - 2026-12-04
 
 ### Changed
