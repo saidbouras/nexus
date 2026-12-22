@@ -316,6 +316,33 @@ test('[1m] matches its base price; an unknown model is —, never a guess', asyn
   await pane.unmount()
 })
 
+test('an unpriced model gets one toast naming it; priced models none', async ($, on) => {
+  const toasts: string[] = []
+  on('ui.toast', async (_$, e) => {
+    toasts.push(String((e as { message?: unknown; text?: unknown }).message ?? (e as { text?: unknown }).text ?? JSON.stringify(e)))
+    return { value: undefined }
+  })
+  await drive($, on)
+  // a3 answers as qwen3.6:35b-a3b, which the default table has no price for
+  expect(toasts).toHaveLength(1)
+  expect(toasts[0]).toContain('no price for qwen3.6:35b-a3b')
+  // a second request on the same model is not warned about again
+  for await (const _chunk of $.turn.step({ turnId: 'a3', index: 5, model: 'qwen3.6:35b-a3b', messageCount: 1, agentId: 'a3' })) {
+    // read to the end
+  }
+  expect(toasts).toHaveLength(1)
+})
+
+test('a toast that fails leaves the step recorded', async ($, on) => {
+  on('ui.toast', async () => {
+    throw new Error('no toast here')
+  })
+  await drive($, on)
+  const pane = await $.ui.mount({ plugin: 'nexus', surface: 'terminal', ...PANE })
+  expect((await textOf(pane, 't-cost-a3'))?.trim()).toBe('—')
+  await pane.unmount()
+})
+
 test('uplift adds its percent to every price', { options: { upliftPct: 10 } }, async ($, on) => {
   await drive($, on)
   const ui = await mountBand($, 120)

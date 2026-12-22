@@ -4,6 +4,11 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Added
+- `/route report` shows a `prices:` line: the date the built-in price table was last checked (`DEFAULT_PRICES_UPDATED` in `hooks/hud/cost.ts`), its age in days, and how many entries the `prices` setting adds or overrides.
+- The HUD shows a toast the first time a model with no price answers in a session (for example a local Ollama model). Its cost still shows as `—` and is left out of the spend. Before, only the `—` showed it.
+- CI: a weekly `Model staleness check` workflow (also runnable by hand, and run on a pull request that changes `hooks/router/classify.ts`) sends a one-token request to every model id the `anthropic` and `databricks` profiles route to by default, and fails, naming each id, when one no longer resolves. A profile whose secrets are not set is skipped with a notice.
+
 ## [1.1.0] - 2026-12-04
 
 ### Changed
