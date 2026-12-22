@@ -4,6 +4,12 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Changed
+- Install docs now recommend a pinned install (`--marketplace 'saidbouras/nexus#v1.1.0'`, a release tag or full commit SHA) and keep the unpinned command as an explicit "always latest" option, with the supply-chain caveat and how to move to a newer release.
+
+### Added
+- Tests that the router fails open when every classifier backend fails after a model is already committed (`turn.step` stays on the committed model) and on `agent.spawn` (the spawn is not rewritten). They confirmed the existing behaviour; no logic changed.
+
 ## [1.1.0] - 2026-12-04
 
 ### Changed
