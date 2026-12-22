@@ -21,6 +21,8 @@
 import type { EngineInterface, ModelCompleteResult, Register } from 'claude-code'
 
 import { appendLog } from '../router/log'
+import { markOutcome, recordOutcome } from '../router/outcomes'
+import type { OutcomeAnchor } from '../router/outcomes'
 import { recordUsage } from '../router/report'
 import type { RouteLogEntry } from '../../types'
 import {
@@ -46,6 +48,10 @@ export type EscalateConfig = {
   frontierModel: string
   /** the plugin's `decisionLog` option: false = consult calls are not logged; default true */
   decisionLog?: boolean
+  /** the router's current task id, carried by the `consulted` entry (absent before the router logged anything) */
+  task?: string
+  /** the router's current anchor: an answered consult counts once as an escalation after it (`router.outcomes`) */
+  anchor?: OutcomeAnchor
 }
 
 /** How long one consult may take before it resolves `aborted`. */
@@ -125,6 +131,8 @@ async function record($: EngineInterface, cfg: EscalateConfig, entry: RouteLogEn
   }
   const u = r?.usage
   const tokens = u ? u.input_tokens + u.output_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens : 0
+  // an answered consult is an escalation after the task's routed decision, counted once per anchor
+  if (cfg.decisionLog !== false && r?.isAnswered && cfg.anchor !== undefined && markOutcome(cfg.anchor, 'escalations')) tasks.push(recordOutcome($, cfg.anchor, 'escalations'))
   if (r?.isAnswered || tokens > 0) {
     tasks.push(
       recordUsage($, {
@@ -151,7 +159,7 @@ async function writeLog($: EngineInterface, entry: RouteLogEntryFields): Promise
 async function consult($: EngineInterface, cfg: EscalateConfig, args: Record<string, unknown>, agentId: unknown): Promise<{ result: string } | { deny: string }> {
   const session = await sessionIdOf($)
   const loop = typeof agentId === 'string' && agentId !== '' ? agentId : 'main'
-  const base = { session, loop, action: 'consulted' as const, to: cfg.frontierModel }
+  const base = { session, loop, action: 'consulted' as const, to: cfg.frontierModel, ...(cfg.task !== undefined ? { task: cfg.task } : {}) }
 
   if (cfg.consultMax <= 0) return { deny: 'consult is turned off for this session.' }
   const brief = briefOf(args)

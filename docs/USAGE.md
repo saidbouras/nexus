@@ -144,7 +144,7 @@ Start here when something looks wrong. It prints:
 
 ### `/route log`
 
-`/route log [n]` prints the newest `n` decisions (default 20, at most 200), newest first, one line each:
+`/route log [n]` prints the newest `n` decisions (default 20, at most 1000), newest first, one line each:
 
 ```
 11-04 16:20 main  rerouted (idle) sonnet 5.5  ctx 152k
@@ -154,13 +154,13 @@ Start here when something looks wrong. It prints:
 
 Each line has the time, the loop, the category and difficulty with the confidence and the classifier step, the action with its reason, the models (before → routed), the labels `specified`, `scope` and `evidence`, `commit` when the decision committed the session's model, and the context size. Parts an entry does not have are left out.
 
-The actions are `switched`, `kept`, `hint`, `low-confidence`, `continuation`, `classifier-failed`, `pinned`, `unknown-context`, `vague`, `escalated`, `consulted` and `rerouted`. In `task` mode, a vague prompt that moves a heavier session down to the medium model is logged `switched` with the reason `start-medium`, a vague prompt with a confident lighter route that moves the session to that route is logged `switched` with the reason `start-light`, a low-confidence keep that moves a session up from a lighter model to the medium model is logged `switched` with the reason `recover-medium`, and a vague prompt that gets a delegation hint is logged `vague` with the reason `hint`. After the commit, a lighter route that gets the hint below `switchConfidence` is logged `low-confidence` with the reason `hint`, and one whose hint was left out because the previous prompt got the same one has the reason `hint-repeat`. A `nexus:frontier` spawn is logged `escalated (frontier)`, and each `consult` call is logged `consulted`. A dropped commitment is logged `rerouted`, with the reason `clear`, `compact`, `resume` or `idle`.
+The actions are `switched`, `kept`, `hint`, `low-confidence`, `continuation`, `classifier-failed`, `pinned`, `unknown-context`, `vague`, `escalated`, `consulted` and `rerouted`. In `task` mode, a vague prompt that moves a heavier session down to the medium model is logged `switched` with the reason `start-medium`, a vague prompt with a confident lighter route that moves the session to that route is logged `switched` with the reason `start-light`, a low-confidence keep that moves a session up from a lighter model to the medium model is logged `switched` with the reason `recover-medium`, and a vague prompt that gets a delegation hint is logged `vague` with the reason `hint`. After the commit, a lighter route that gets the hint below `switchConfidence` is logged `low-confidence` with the reason `hint`, and one whose hint was left out because the previous prompt got the same one has the reason `hint-repeat`. A `nexus:frontier` spawn is logged `escalated (frontier)`, and each `consult` call is logged `consulted`. A dropped commitment is logged `rerouted`, with the reason `clear`, `compact`, `resume` or `idle`. A `/model` change away from the routed model is logged `overridden`, a prompt reporting a failure within 3 prompts of a route `followup-failure`, and a request that ran on another model than the router applied `reconcile-mismatch` ([Configuration: Outcomes](CONFIGURATION.md#outcomes)).
 
-The log is kept in the plugin's own store across sessions, newest 200 entries, and holds no prompt text. `/route log clear` empties it. It needs `decisionLog` on (the default). What an entry holds: [Privacy: Decision log](PRIVACY.md#decision-log).
+The log is kept in the plugin's own store across sessions, newest 1000 entries, and holds no prompt text. `/route log clear` empties it. It needs `decisionLog` on (the default). What an entry holds: [Privacy: Decision log](PRIVACY.md#decision-log).
 
 ### `/route log export`
 
-`/route log export [path]` writes the decision log and the usage records as JSONL: one `{"type":"decision",...}` line per log entry and one `{"type":"usage",...}` line per usage record (tokens per session and model). The default file is `nexus-route-<YYYYMMDD-HHmm>.jsonl` in the session's working directory; a relative path is also resolved there. The file holds no prompt text.
+`/route log export [path]` writes the decision log, the usage records and the outcome counts as JSONL: one `{"type":"decision",...}` line per log entry (with its `ms`, `task` and `anchor`), one `{"type":"usage",...}` line per usage record (tokens per session and model) and one `{"type":"outcome",...}` line per routed cell and model. The default file is `nexus-route-<YYYYMMDD-HHmm>.jsonl` in the session's working directory; a relative path is also resolved there. The file holds no prompt text.
 
 ### `/route report`
 
@@ -170,6 +170,14 @@ The log is kept in the plugin's own store across sessions, newest 200 entries, a
 - A total line. Models with no entry in the price table are listed as unpriced and left out of the cost and the saving.
 - A baseline: the same tokens priced at the frontier model (the `reasoning/high` cell, Opus by default), and the saving in dollars and percent. The baseline is an estimate: another model would have used different tokens.
 - Decision counts: switched, escalated, consulted, rerouted, vague, and kept or hint.
+- Outcomes per routed cell and model, for these sessions: how many routes (a commit or a switch) went there, and the share followed in their task by an override, an escalation or a follow-up failure, the mismatches, the median classifier time and an estimated cost per task (the session's cost on that model split across its routes there). Then the same counts all-time, from `router.outcomes`:
+
+```
+outcomes per routed cell and model (these sessions; a route is a commit or a switch, each outcome counted once per route in its task):
+  coding/high → opus 5.5      3 routed · override 0% · escalation 33% · follow-up failure 0% · mismatch 0 · classifier p50 420ms · ≈ $0.42/task
+outcomes all-time (router.outcomes, kept when the log rotates):
+  coding/high → opus 5.5     41 routed · override 2% · escalation 10% · follow-up failure 5% · mismatch 0
+```
 
 The report needs `decisionLog` on: token use is recorded only then. Prices come from the HUD's price table (`prices`, `upliftPct`).
 

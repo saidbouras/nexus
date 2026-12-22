@@ -84,7 +84,7 @@
   "decisionLog": {
     "type": "boolean",
     "title": "Decision log",
-    "description": "Append every main-loop and subagent routing outcome (switched, kept, hint, low-confidence, continuation, classifier-failed, pinned, unknown-context, vague, escalated, consulted, rerouted) to a log in the plugin's own store, kept across sessions, newest 200 entries: time, session id, loop, action, category, difficulty, confidence, classifier step, models, context size, reason and task labels; never any prompt text. With it on, the token use per session and model is kept too, for /route report. /route log [n] prints it, /route log clear empties it, /route log export [path] writes it as JSONL. Off records nothing.",
+    "description": "Append every main-loop and subagent routing outcome (switched, kept, hint, low-confidence, continuation, classifier-failed, pinned, unknown-context, vague, escalated, consulted, rerouted, overridden, followup-failure, reconcile-mismatch) to a log in the plugin's own store, kept across sessions, newest 1000 entries: time, session id, task id, loop, action, category, difficulty, confidence, classifier step and its time in ms, models, context size, reason and task labels; never any prompt text. With it on, the token use per session and model is kept too, and outcome counts per routed cell and model (router.outcomes), for /route report. /route log [n] prints it, /route log clear empties it, /route log export [path] writes it as JSONL. Off records nothing.",
     "default": true
   },
   "labels": {

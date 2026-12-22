@@ -3,8 +3,10 @@ import type { On } from 'claude-code'
 
 import { formatAt, formatEntry, labelsHint } from './log'
 import { LOG_KEY } from './log'
-import { REPORT_USAGE, USAGE_KEY, USAGE_SESSIONS, defaultExportPath, exportLines, formatReport, mergedUsage, parseSessions } from './report'
-import type { RouteLogEntry, UsageRecord } from '../../types'
+import { REPORT_USAGE, USAGE_KEY, USAGE_SESSIONS, defaultExportPath, exportLines, formatReport, mergedUsage, outcomeRows, parseSessions } from './report'
+import { OUTCOMES_CAP, OUTCOMES_KEY, bumpedOutcomes, markOutcome, outcomesOf, sameModel } from './outcomes'
+import type { OutcomeAnchor } from './outcomes'
+import type { OutcomeRecord, RouteLogEntry, UsageRecord } from '../../types'
 
 // The test runtime has a console; the hooks module's environment does not.
 declare const console: { log: (...args: unknown[]) => void }
@@ -247,5 +249,135 @@ describe('router log: 0.7.0 lines', () => {
     // only language/project/failure labels: no hint
     expect(labelsHint({ language: 'sql', project: 'data' })).toBe('')
     expect(labelsHint(undefined)).toBe('')
+  })
+})
+
+describe('router outcomes: the long-run counts (router.outcomes)', () => {
+  const cell = { route: 'coding', difficulty: 'high', model: 'm' } as const
+
+  test('a count merges into its cell x model record; the rest start at 0; garbage reads as empty', () => {
+    let o = bumpedOutcomes(undefined, cell, 'routed', 1)
+    o = bumpedOutcomes(o, cell, 'routed', 2)
+    o = bumpedOutcomes(o, cell, 'overrides', 3)
+    o = bumpedOutcomes(o, { ...cell, model: 'n' }, 'routed', 4)
+    o = bumpedOutcomes(o, { ...cell, difficulty: 'low' }, 'followupFailures', 5)
+    expect(o).toEqual([
+      { route: 'coding', difficulty: 'high', model: 'm', routed: 2, overrides: 1, escalations: 0, followupFailures: 0, mismatches: 0, at: 3 },
+      { route: 'coding', difficulty: 'high', model: 'n', routed: 1, overrides: 0, escalations: 0, followupFailures: 0, mismatches: 0, at: 4 },
+      { route: 'coding', difficulty: 'low', model: 'm', routed: 0, overrides: 0, escalations: 0, followupFailures: 1, mismatches: 0, at: 5 },
+    ])
+    expect(outcomesOf('garbage')).toEqual([])
+    expect(outcomesOf([{ nope: 1 }, ...o])).toHaveLength(3)
+  })
+
+  test('at most OUTCOMES_CAP records, the least recently updated dropped', () => {
+    let o: OutcomeRecord[] = []
+    for (let i = 0; i < OUTCOMES_CAP + 2; i++) o = bumpedOutcomes(o, { ...cell, model: `m${i}` }, 'routed', 100 + i)
+    expect(o).toHaveLength(OUTCOMES_CAP)
+    expect(o.some(r => r.model === 'm0' || r.model === 'm1')).toBe(false)
+  })
+
+  test('markOutcome: once per anchor and kind', () => {
+    const a: OutcomeAnchor = { ...cell, task: 't', prompts: 0, seen: {} }
+    expect([markOutcome(a, 'overrides'), markOutcome(a, 'overrides'), markOutcome(a, 'escalations')]).toEqual([true, false, true])
+  })
+
+  test('sameModel: a gateway prefix, a [1m] suffix, a dated id or an alias name the same model; another version or family does not', () => {
+    expect(sameModel('claude-opus-5-5', 'system.ai.claude-opus-5-5[1m]')).toBe(true)
+    expect(sameModel('claude-opus-5-5', 'claude-opus-5-5-20261101')).toBe(true)
+    expect(sameModel('opus', 'claude-opus-5-5')).toBe(true)
+    expect(sameModel('claude-opus-5-5', 'claude-opus-4-6')).toBe(false)
+    expect(sameModel('claude-opus-5-5', 'claude-sonnet-5-5')).toBe(false)
+    expect(sameModel('qwen3.6:35b', 'qwen3.6:35b')).toBe(true)
+    expect(sameModel('qwen3.6:35b', 'llama4')).toBe(false)
+  })
+})
+
+describe('router report: outcomes per routed cell and model', () => {
+  const T = Date.UTC(2026, 11, 1, 10, 0)
+  const anchor = (over: Partial<RouteLogEntry>) => entry({ action: 'switched', route: 'coding', difficulty: 'high', to: 'alpha-1', anchor: 'alpha-1', ...over } as RouteLogEntry)
+  const log: RouteLogEntry[] = [
+    // before 1.2.0: no task, left out
+    entry({ at: T - 10, action: 'switched', route: 'coding', difficulty: 'high', to: 'alpha-1' }),
+    // task a: routed to coding/high alpha, then overridden, consulted, escalated twice (counted once), a follow-up failure
+    anchor({ at: T, task: 'a', ms: 300 }),
+    entry({ at: T + 1, action: 'overridden', task: 'a', from: 'alpha-1', expected: 'alpha-1', actual: 'beta-1' }),
+    entry({ at: T + 2, action: 'escalated', task: 'a' }),
+    entry({ at: T + 3, action: 'escalated', task: 'a' }),
+    entry({ at: T + 4, action: 'followup-failure', task: 'a', reason: 'crash', after: 1 }),
+    // a subagent's mismatch does not count against the main loop's route; a capped consult is no escalation
+    entry({ at: T + 5, action: 'reconcile-mismatch', loop: 'agent1', task: 'a', expected: 'alpha-1', actual: 'beta-1' }),
+    // task a re-routed: a later anchor in the same task, to beta, with a main-loop mismatch
+    anchor({ at: T + 6, task: 'a', to: 'beta-1', anchor: 'beta-1', ms: 500 }),
+    entry({ at: T + 7, action: 'consulted', task: 'a', reason: 'cap' }),
+    entry({ at: T + 8, action: 'reconcile-mismatch', task: 'a', expected: 'beta-1', actual: 'alpha-1' }),
+    // task b: routed to coding/high alpha, nothing after it but an answered consult
+    anchor({ at: T + 9, task: 'b', ms: 100 }),
+    entry({ at: T + 10, action: 'consulted', task: 'b' }),
+    // the same task id in another session is another task
+    anchor({ at: T + 11, session: 's2', task: 'b', ms: 200 }),
+  ]
+  // s1 used alpha for $3 (two routes there share it), beta for $2; s2 alpha for $1
+  const records = [
+    rec({ session: 's1', model: 'alpha-1', at: T, input: 3_000_000 }),
+    rec({ session: 's1', model: 'beta-1', at: T, input: 200_000 }),
+    rec({ session: 's2', model: 'alpha-1', at: T, input: 1_000_000 }),
+  ]
+
+  test('outcomeRows: each route and what followed it in its task, once each; the medians; the cost split across the session\'s routes', () => {
+    const prices = JSON.parse(PRICES)
+    const rows = outcomeRows(log, records, { ...prices }, 0)
+    expect(rows).toEqual([
+      // alpha: tasks a and b in s1 ($3 / 2 = $1.50 each), b in s2 ($1): median $1.50; ms 300, 100, 200: median 200
+      { route: 'coding', difficulty: 'high', model: 'alpha-1', routed: 3, overrides: 1, escalations: 2, followupFailures: 1, mismatches: 0, medianMs: 200, medianCost: 1.5 },
+      { route: 'coding', difficulty: 'high', model: 'beta-1', routed: 1, overrides: 0, escalations: 0, followupFailures: 0, mismatches: 1, medianMs: 500, medianCost: 2 },
+    ])
+  })
+
+  test('the report adds both sections after the decision counts; the rest is as before', () => {
+    const totals: OutcomeRecord[] = [{ route: 'coding', difficulty: 'high', model: 'alpha-1', routed: 40, overrides: 2, escalations: 4, followupFailures: 1, mismatches: 0, at: T }]
+    const text = formatReport(records, log, 10, { prices: PRICES }, 'beta-1', totals)
+    console.log(`\n── /route report with outcomes ──\n${text}`)
+    const lines = text.split('\n')
+    const at = lines.findIndex(l => l.startsWith('decisions: '))
+    expect(lines.slice(at + 1)).toEqual([
+      'outcomes per routed cell and model (these sessions; a route is a commit or a switch, each outcome counted once per route in its task):',
+      '  coding/high → alpha-1  3 routed · override 33% · escalation 67% · follow-up failure 33% · mismatch 0 · classifier p50 200ms · ≈ $1.50/task',
+      '  coding/high → beta-1   1 routed · override 0% · escalation 0% · follow-up failure 0% · mismatch 1 · classifier p50 500ms · ≈ $2.00/task',
+      "  (≈ cost per task: the session's cost on that model split across its routes there; an estimate)",
+      'outcomes all-time (router.outcomes, kept when the log rotates):',
+      '  coding/high → alpha-1  40 routed · override 5% · escalation 10% · follow-up failure 3% · mismatch 0',
+    ])
+    // without anchors or counts, the report ends at the decision counts, as before
+    expect(formatReport(records, [], 10, { prices: PRICES }, 'beta-1').split('\n').at(-1)).toMatch(/^decisions: /)
+  })
+
+  test('/route report reads router.outcomes from the store', { options: { prices: PRICES } }, async ($, on) => {
+    const totals: OutcomeRecord[] = [{ route: 'fast', difficulty: 'low', model: 'alpha-1', routed: 4, overrides: 1, escalations: 0, followupFailures: 0, mismatches: 0, at: T }]
+    world(on, { [USAGE_KEY]: records, [LOG_KEY]: [], [OUTCOMES_KEY]: totals })
+    const text = ((await $.command.run(command('report'))) as { text: string }).text
+    expect(text).toContain('outcomes all-time (router.outcomes, kept when the log rotates):\n  fast/low → alpha-1  4 routed · override 25% · escalation 0% · follow-up failure 0% · mismatch 0')
+  })
+
+  test('/route log export: the new fields on decision lines, one outcome line per count', async ($, on) => {
+    const totals: OutcomeRecord[] = [{ route: 'coding', difficulty: 'high', model: 'alpha-1', routed: 1, overrides: 1, escalations: 0, followupFailures: 0, mismatches: 0, at: T }]
+    const entries = [log[1] as RouteLogEntry, log[2] as RouteLogEntry, log[9] as RouteLogEntry]
+    world(on, { [USAGE_KEY]: [records[0]], [LOG_KEY]: entries, [OUTCOMES_KEY]: totals }, T)
+    const writes: string[] = []
+    on('fs.write', async (_$, e) => (writes.push(e.text), { value: undefined }))
+    const text = ((await $.command.run(command('log export /tmp/o.jsonl'))) as { text: string }).text
+    expect(text).toBe('router: exported 3 decisions, 1 outcome count and 1 usage record to /tmp/o.jsonl.')
+    const lines = (writes[0] ?? '').trimEnd().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
+    expect(lines).toEqual([
+      { type: 'decision', ...entries[0] },
+      { type: 'decision', ...entries[1] },
+      { type: 'decision', ...entries[2] },
+      { type: 'usage', ...records[0] },
+      { type: 'outcome', ...totals[0] },
+    ])
+    expect(lines[0]).toMatchObject({ task: 'a', ms: 300, anchor: 'alpha-1' })
+    expect(lines[1]).toMatchObject({ action: 'overridden', expected: 'alpha-1', actual: 'beta-1' })
+    expect(lines[2]).toMatchObject({ action: 'reconcile-mismatch', expected: 'beta-1', actual: 'alpha-1' })
+    expect(exportLines([], [], totals)).toBe(`${JSON.stringify({ type: 'outcome', ...totals[0] })}\n`)
   })
 })
