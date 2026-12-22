@@ -133,6 +133,7 @@ Start here when something looks wrong. It prints:
 
 - Whether routing is on, the profile, the main-loop mode with its switch rule (for `task`: the escalation target, the cache TTL and the committed model, or `not committed`), the fallback policy, and the pin if one is set.
 - The classifier chain, each step with its state, for example `jev (gateway, <model>)`, `haiku (not available)` or `local (<model>, not reachable)`.
+- With `localOnlyPaths` set, an `egress:` line: `local only` and the pattern that matched (the chain line then shows the local step alone), or `open` when the working directory matches no pattern.
 - The classifier counters, for example `classifier: 38 calls · 12 skipped (continuation)`. They are kept in memory and reset by `/clear` or a resume.
 - The session's fallback choices, if any (a step chosen for the session, a stay, the last failure).
 - Whether the decision log is on.

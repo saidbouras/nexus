@@ -49,6 +49,8 @@ export type Io = {
   complete: (request: ModelCompleteRequest) => Promise<ModelCompleteResult>
   /** `$.ui.ask`: rejects when dismissed or headless. */
   ask: AskUser
+  /** `$.session.cwd()`: the session's working directory, undefined (or a rejection) when the engine cannot tell. */
+  cwd: () => Promise<string | undefined>
 }
 
 /** What one classification is asked about: the latest message and where it came from. */

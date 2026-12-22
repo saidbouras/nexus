@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, EventResult, Events, PluginOptions, Register, Timer } from 'claude-code'
 
-import type { BandMode, ChartGroup, ChartMetric, Loop, ModelUse, RouteMark, RouterDecision, Step, ToolRun } from '../../types'
+import type { BandMode, ChartGroup, ChartMetric, Loop, ModelUse, RouteMark, RouterDecision, RouterEgress, Step, ToolRun } from '../../types'
 import {
   activeLoop,
   agentTable,
@@ -55,6 +55,8 @@ const routes = atom({ plugin: 'nexus', key: 'routes' } as const, [] as RouteMark
 // default) until it decides or while it is not loaded; `routerEnabled` false after `/route off`.
 const routerLast = atom({ plugin: 'nexus', key: 'routerLast' } as const, null as RouterDecision | null)
 const routerEnabled = atom({ plugin: 'nexus', key: 'routerEnabled' } as const, true)
+// The router's egress enforcement (`localOnlyPaths`): null while none applies.
+const routerEgress = atom({ plugin: 'nexus', key: 'routerEgress' } as const, null as RouterEgress | null)
 
 // The interval handle is not state: a hot reload cancels the old environment's
 // timers, and the next event starts a fresh one when something runs.
@@ -286,6 +288,15 @@ async function readRoutes($: EngineInterface): Promise<{ route: RouteMark | null
   }
 }
 
+/** Whether the router enforces local-only egress for this session; false when it cannot tell (the router decides, not this). */
+async function readLocalOnly($: EngineInterface): Promise<boolean> {
+  try {
+    return (await read($, routerEgress))?.mode === 'local-only'
+  } catch {
+    return false
+  }
+}
+
 /**
  * Everything a drawing reads, once per render. `viewing` is the agent whose
  * transcript is on screen (`props.view.agentId`): the route line and trail are
@@ -309,6 +320,7 @@ async function context($: EngineInterface, hasPrices: boolean, viewing?: string)
     hasPrices,
     route: r.route,
     routes: r.routes,
+    isLocalOnly: await readLocalOnly($),
     setMetric: m => setMetric($, m),
     setGroup: g => setGroup($, g),
   }
@@ -429,7 +441,7 @@ export const register: Register = on => {
     if (separators) room -= tableRows - 1
     const showModels = nModels > 0 && room >= nModels + 2
     if (showModels) room -= nModels + 2
-    const showRoute = c.route !== null && room >= 1
+    const showRoute = (c.route !== null || c.isLocalOnly === true) && room >= 1
     if (showRoute) room -= 1
     const showTicker = c.list.some(l => l.tools.length > 0) && room >= 2
 
@@ -484,7 +496,7 @@ export const register: Register = on => {
     const tree = treeRows(c.list)
     // The route (the only live view of the router) claims a row once the table
     // has its head and one row; the table's further rows come after it.
-    const showRoute = c.route !== null && room >= 3
+    const showRoute = (c.route !== null || c.isLocalOnly === true) && room >= 3
     if (showRoute) room -= 1
     let tableRows = 0
     if (room >= 2) {

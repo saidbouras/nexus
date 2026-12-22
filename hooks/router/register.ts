@@ -45,12 +45,14 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, EventResult, Events, On, PluginOptions } from 'claude-code'
 
-import type { RerouteReason, RouteAction, RouterDecision, RouteBackend, RouteDifficulty, RouteLabel, RouteLabels, RouteLogAction, RouteLogEntry } from '../../types'
+import type { RerouteReason, RouterEgress, RouteAction, RouterDecision, RouteBackend, RouteDifficulty, RouteLabel, RouteLabels, RouteLogAction, RouteLogEntry } from '../../types'
 import { DIFFICULTIES, FRONTIER_AGENT, LABELS, frontierModel, isDifficulty, isHeavier, isLabel, modelTier, parseRoutes, readConfig, routeFor, windowFor } from './classify'
 import type { RouteMap, RouterConfig, StepName } from './classify'
 import { OllamaProbe, TimeoutError, TokenCache, isConfigured, jevRoute } from './backends'
 import type { Io, StepState } from './backends'
 import { Consent, runChain } from './consent'
+import { LOCAL_ONLY_CHAIN, egressOf } from './egress'
+import type { Egress } from './egress'
 import { isContinuation } from './skip'
 import type { Decision } from './consent'
 import { LOG_CAP, appendLog, cellName, clearLog, formatLog, formatTokens, parseCount, readLog } from './log'
@@ -64,6 +66,7 @@ const last = atom({ plugin: 'nexus', key: 'routerLast' } as const, null)
 // learns the session's model only from a request (routerStep fills it in).
 const UNKNOWN_MODEL = 'session model'
 const isEnabled = atom({ plugin: 'nexus', key: 'routerEnabled' } as const, true)
+const egressState = atom({ plugin: 'nexus', key: 'routerEgress' } as const, null as RouterEgress | null)
 
 const MAX_CACHED = 200
 const DEFAULT_KEY_ENV = 'TYPESAFE_API_KEY'
@@ -86,6 +89,7 @@ function ioOf($: EngineInterface): Io {
     // with printenv. Either way the value stays in memory, never logged.
     env: async name => {
       if (name === DEFAULT_KEY_ENV) return $.env.get('TYPESAFE_API_KEY')
+      if (name === 'HOME') return $.env.get('HOME')
       if (!ENV_NAME.test(name)) return undefined
       const r = await $.process.run(['printenv', name], { timeoutMs: 2_000 })
       return r.exitCode === 0 ? r.stdout.replace(/\r?\n$/, '') : undefined
@@ -94,6 +98,10 @@ function ioOf($: EngineInterface): Io {
     // `$.model.complete` throws a TypeError here, and the step is then skipped.
     complete: request => $.model.complete(request),
     ask: (question, options) => $.ui.ask(question, options),
+    cwd: async () => {
+      const v = await $.session.cwd()
+      return typeof v === 'string' && v !== '' ? v : undefined
+    },
   }
 }
 
@@ -367,9 +375,19 @@ function pinDecision(r: Router, pin: Pin): Decision {
   return { route: pin.route, difficulty: pin.difficulty, model: cell.model, effort: cell.effort, confidence: 1, backend: 'local' }
 }
 
-function classify($: EngineInterface, r: Router, message: string, channel: string): Promise<Decision | undefined> {
+async function classify($: EngineInterface, r: Router, message: string, channel: string): Promise<Decision | undefined> {
   r.calls++
-  return runChain(ioOf($), r.cfg, r.routes, r.steps, r.consent, { message, channel })
+  const io = ioOf($)
+  // For the HUD and /route status only: runChain decides the egress itself, whatever this shows.
+  await showEgress($, await egressOf(io, r.cfg)).catch(() => undefined)
+  return runChain(io, r.cfg, r.routes, r.steps, r.consent, { message, channel })
+}
+
+/** Publishes the session's egress (`routerEgress`) when it changed: the HUD's `egress: local only`. */
+async function showEgress($: EngineInterface, egress: Egress): Promise<void> {
+  const value: RouterEgress | null = egress.localOnly ? { mode: 'local-only', why: egress.why } : null
+  const prev = await read($, egressState)
+  if ((prev?.why ?? null) !== (value?.why ?? null)) await update($, egressState, () => value)
 }
 
 async function describeStep($: EngineInterface, r: Router, step: StepName): Promise<string> {
@@ -798,10 +816,12 @@ async function checkIdle($: EngineInterface, r: Router): Promise<void> {
 // hooks/register.tsx calls these from the plugin's one hook per shared event,
 // each isolated there: a throw leaves the request as the engine had it.
 
-/** session.start: clear an old status entry, register /route. */
-export async function routerSessionStart($: EngineInterface): Promise<void> {
+/** session.start: clear an old status entry, show the session's egress, register /route. */
+export async function routerSessionStart($: EngineInterface, r: Router): Promise<void> {
   // Clear the status entry an older jev-router (< 0.2.1) may have left behind.
   $.ui.status(undefined)
+  // The HUD shows `egress: local only` from the start, before any classification.
+  await showEgress($, await egressOf(ioOf($), r.cfg)).catch(() => undefined)
   await $.command.register({
     name: 'route',
     description:
@@ -1179,7 +1199,11 @@ async function command($: EngineInterface, r: Router, args: string): Promise<{ t
 
   const enabled = await read($, isEnabled)
   const d = await read($, last)
-  const chain = cfg.chain.length > 0 ? (await Promise.all(cfg.chain.map(s => describeStep($, r, s)))).join(' → ') : 'none'
+  const egress = await egressOf(ioOf($), cfg)
+  const steps = egress.localOnly ? LOCAL_ONLY_CHAIN : cfg.chain
+  const chain =
+    (steps.length > 0 ? (await Promise.all(steps.map(s => describeStep($, r, s)))).join(' → ') : 'none') +
+    (egress.localOnly ? ` (local only: jev and haiku are never called; configured chain ${cfg.chain.join(',') || 'none'})` : '')
   const now = await $.clock.now()
   const session = [
     consent.preferred ? `using ${consent.preferred} for this session` : '',
@@ -1201,6 +1225,9 @@ async function command($: EngineInterface, r: Router, args: string): Promise<{ t
     text: [
       `router: ${enabled ? 'on' : 'off'} · profile ${cfg.profile} · main loop ${mode} · fallback ${cfg.fallbackPolicy}${r.pinned ? ` · pinned ${cellName(r.pinned.route, r.pinned.difficulty)}` : ''}`,
       `chain: ${chain}`,
+      ...(cfg.localOnlyPaths.length > 0
+        ? [egress.localOnly ? `egress: local only · ${egress.why} · a failed local step leaves the request unrouted` : `egress: open · cwd matches no localOnlyPaths pattern (${cfg.localOnlyPaths.length})`]
+        : []),
       `classifier: ${r.calls} call${r.calls === 1 ? '' : 's'} · ${cfg.continuationSkip ? `${r.skipped} skipped (continuation)` : 'continuation skip off'}`,
       ...(session.length > 0 ? [`session: ${session.join(' · ')}`] : []),
       `decision log: ${cfg.decisionLog ? 'on' : 'off'} · /route log [n] shows it, /route log clear empties it, /route log export [path] writes it · /route report [n]`,

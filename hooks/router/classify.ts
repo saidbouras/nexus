@@ -4,6 +4,7 @@
 // consent.ts walks the chain.
 
 import type { RouteBackend, RouteDifficulty, RouteEffort, RouteLabel, RouteLabels } from '../../types'
+import { parsePaths } from './egress'
 import { parsePhrases } from './skip'
 
 export const LABELS: readonly RouteLabel[] = ['fast', 'general', 'reasoning', 'coding']
@@ -530,6 +531,8 @@ export type RouterConfig = {
   consultMax: number
   /** task: the idle gap (minutes, > 0) after which the prompt cache counts as cold and the commitment is dropped. */
   cacheTtlMinutes: number
+  /** Globs of working directories whose sessions classify with the local step only (egress.ts); empty: no enforcement. */
+  localOnlyPaths: readonly string[]
 }
 
 export function parseChain(raw: unknown): StepName[] {
@@ -613,6 +616,7 @@ export function readConfig(options: Readonly<Record<string, unknown>>): RouterCo
     escalation: typeof options.escalation === 'boolean' ? options.escalation : true,
     consultMax: Math.max(0, Math.floor(num('consultMax', 5))),
     cacheTtlMinutes: num('cacheTtlMinutes', DEFAULT_CACHE_TTL_MINUTES) > 0 ? num('cacheTtlMinutes', DEFAULT_CACHE_TTL_MINUTES) : DEFAULT_CACHE_TTL_MINUTES,
+    localOnlyPaths: parsePaths(options.localOnlyPaths),
   }
 }
 

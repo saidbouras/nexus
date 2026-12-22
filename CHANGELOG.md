@@ -4,6 +4,9 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Added
+- Setting `localOnlyPaths` (default empty): a comma list of working-directory globs. In a session whose working directory matches one, the router classifies with the local step (Ollama) only. Jev and Haiku are never called, whatever `chain`, `fallbackPolicy` or a consent answer say, and a failed or unreachable local step leaves the request unrouted instead of falling back. An unreadable working directory counts as a match. The HUD route line shows `egress: local only`, and `/route status` shows an `egress:` line. Nothing changes while it is empty.
+
 ## [1.1.0] - 2026-12-04
 
 ### Changed

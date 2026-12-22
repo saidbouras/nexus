@@ -26,6 +26,12 @@
     ],
     "default": "ask"
   },
+  "localOnlyPaths": {
+    "type": "string",
+    "title": "Local-only paths",
+    "description": "Comma list of working-directory globs (e.g. ~/work/client-x/**, /srv/secret-repo, **/internal-*). A session whose working directory is, or lies under, a match classifies with the local step (Ollama on localhost) only: jev and haiku are never called, whatever Classifier chain, When a classifier fails or a consent answer say, and a failed or unreachable local step leaves the request unrouted. ** spans directories, * and ? stay within one name, ~ is your home, a relative pattern matches at any depth; matching ignores case. An unreadable working directory counts as a match. Empty = no enforcement.",
+    "default": ""
+  },
   "routeMainLoop": {
     "type": "string",
     "title": "Main-loop routing",
