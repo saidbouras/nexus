@@ -4,6 +4,10 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Added
+- A circuit breaker per classifier step. Two availability failures of a step in a row (timeout, network or HTTP error, token or auth failure) open it, and the chain then skips the step at no cost: no call, no timeout, no dialog. After 1 minute (10 minutes for an auth or token failure) one request probes the step; a success closes the breaker and a failed probe doubles the pause, up to 15 minutes. An unreadable answer never opens it. Under `fallbackPolicy` `ask` the call that trips it says how long the step is paused, and you are not asked again while it stays open. The state is kept in the plugin store (`router.breakers`) across sessions, written only when a breaker opens or closes. `/route status` lists each breaker, the HUD's route line shows `jev open · retry 3m`, and the decision log records `breaker-tripped` and `breaker-closed`. Before this, a Jev outage cost every prompt and every spawn its full 2.5 s timeout.
+- Jev retries a 429 or 503 once, after its `Retry-After` header or 1 second, when that still fits the step's timeout.
+
 ## [1.1.0] - 2026-12-04
 
 ### Changed

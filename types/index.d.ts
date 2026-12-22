@@ -108,8 +108,27 @@ export type RouterDecision = {
  *   `nexus:frontier` subagent spawned on the frontier model.
  * - `consulted`: the `consult` tool asked the frontier model (`to`).
  * - `rerouted`: a `task` commitment was dropped (`reason`: clear, compact, resume, idle).
+ * - `breaker-tripped`: a classifier step's circuit breaker opened (`backend`;
+ *   `reason`: the failure kind, e.g. `timeout`, `auth`); the chain skips it
+ *   until the open window ends. `breaker-closed`: a call to it answered again.
+ *   A `classifier-failed` with `reason` `breaker-open` had a step passed over
+ *   by its open breaker; a decision another step made lists those in `skipped`.
  */
-export type RouteLogAction = 'switched' | 'kept' | 'hint' | 'low-confidence' | 'continuation' | 'classifier-failed' | 'pinned' | 'unknown-context' | 'vague' | 'escalated' | 'consulted' | 'rerouted'
+export type RouteLogAction =
+  | 'switched'
+  | 'kept'
+  | 'hint'
+  | 'low-confidence'
+  | 'continuation'
+  | 'classifier-failed'
+  | 'pinned'
+  | 'unknown-context'
+  | 'vague'
+  | 'escalated'
+  | 'consulted'
+  | 'rerouted'
+  | 'breaker-tripped'
+  | 'breaker-closed'
 
 /** One routing outcome as the decision log keeps it. Never any prompt text. */
 export type RouteLogEntry = {
@@ -138,6 +157,28 @@ export type RouteLogEntry = {
   labels?: RouteLabels
   /** `task` mode: this decision committed the session's model. */
   committed?: boolean
+  /** The classifier steps an open circuit breaker passed over for this decision. */
+  skipped?: ('jev' | 'haiku' | 'local')[]
+}
+
+/** Why a classifier step failed (backends.ts); `error` is a request the engine refused to send. */
+export type ClassifierFailure = 'timeout' | 'auth' | 'http' | 'network' | 'bad-answer' | 'token' | 'error'
+
+/**
+ * One classifier step's circuit breaker (hooks/router/breaker.ts), kept in
+ * `router.breakers` in the plugin's `$.store` between sessions and in
+ * `routerBreakers` for the HUD.
+ */
+export type ClassifierBreaker = {
+  /** availability failures in a row while closed */
+  failures: number
+  /** trips in a row since the step last answered */
+  trips: number
+  /** `$.clock` ms the open window ends; 0 while closed; past it, half-open */
+  openUntil: number
+  /** half-open: a probe is in flight (this process only) */
+  probing: boolean
+  last?: ClassifierFailure
 }
 
 /** Token use of one model in one session (`router.usage` in the plugin's `$.store`). */
@@ -279,6 +320,8 @@ declare module 'claude-code' {
       tick: number
       /** the router's latest decisions, oldest first, at most 12 */
       routes: RouteMark[]
+      /** router: each classifier step's circuit breaker, written when one opens or closes */
+      routerBreakers: Partial<Record<'jev' | 'haiku' | 'local', ClassifierBreaker>>
     }
   }
 }

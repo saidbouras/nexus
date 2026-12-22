@@ -48,11 +48,13 @@ import type { EngineInterface, EventResult, Events, On, PluginOptions } from 'cl
 import type { RerouteReason, RouteAction, RouterDecision, RouteBackend, RouteDifficulty, RouteLabel, RouteLabels, RouteLogAction, RouteLogEntry } from '../../types'
 import { DIFFICULTIES, FRONTIER_AGENT, LABELS, frontierModel, isDifficulty, isHeavier, isLabel, modelTier, parseRoutes, readConfig, routeFor, windowFor } from './classify'
 import type { RouteMap, RouterConfig, StepName } from './classify'
-import { OllamaProbe, TimeoutError, TokenCache, isConfigured, jevRoute } from './backends'
+import { Breakers, OllamaProbe, TimeoutError, TokenCache, isConfigured, jevRoute } from './backends'
 import type { Io, StepState } from './backends'
+import { BREAKERS_KEY, statusLabel } from './breaker'
+import type { Breaker } from './breaker'
 import { Consent, runChain } from './consent'
 import { isContinuation } from './skip'
-import type { Decision } from './consent'
+import type { ChainNote, Decision } from './consent'
 import { LOG_CAP, appendLog, cellName, clearLog, formatLog, formatTokens, parseCount, readLog } from './log'
 import { exportCommand, recordUsage, reportCommand } from './report'
 
@@ -64,6 +66,8 @@ const last = atom({ plugin: 'nexus', key: 'routerLast' } as const, null)
 // learns the session's model only from a request (routerStep fills it in).
 const UNKNOWN_MODEL = 'session model'
 const isEnabled = atom({ plugin: 'nexus', key: 'routerEnabled' } as const, true)
+/** Each classifier step's breaker, for the HUD's ROUTE line; written when one opens or closes. */
+const breakersShown = atom({ plugin: 'nexus', key: 'routerBreakers' } as const, {} as Partial<Record<StepName, Breaker>>)
 
 const MAX_CACHED = 200
 const DEFAULT_KEY_ENV = 'TYPESAFE_API_KEY'
@@ -94,6 +98,16 @@ function ioOf($: EngineInterface): Io {
     // `$.model.complete` throws a TypeError here, and the step is then skipped.
     complete: request => $.model.complete(request),
     ask: (question, options) => $.ui.ask(question, options),
+    sleep: ms => $.clock.sleep(ms),
+    loadBreakers: () => $.store.get(BREAKERS_KEY),
+    // The HUD first, so a store that rejects still leaves the line right.
+    saveBreakers: async (b, persist) => {
+      try {
+        await update($, breakersShown, () => ({ ...b }))
+      } finally {
+        if (persist) await $.store.set(BREAKERS_KEY, b)
+      }
+    },
   }
 }
 
@@ -214,7 +228,7 @@ export function createRouter(options: PluginOptions): Router {
   return {
     cfg,
     routes: parseRoutes(options.routes, cfg.profile),
-    steps: { tokens: new TokenCache(), ollama: new OllamaProbe(), hasModelApi: true },
+    steps: { tokens: new TokenCache(), ollama: new OllamaProbe(), hasModelApi: true, breakers: new Breakers() },
     consent: new Consent(),
     byTurn: new Map(),
     byLoop: new Map(),
@@ -367,9 +381,20 @@ function pinDecision(r: Router, pin: Pin): Decision {
   return { route: pin.route, difficulty: pin.difficulty, model: cell.model, effort: cell.effort, confidence: 1, backend: 'local' }
 }
 
-function classify($: EngineInterface, r: Router, message: string, channel: string): Promise<Decision | undefined> {
+/** A classification: the decision, or none and why (`breaker-open`: an open breaker passed a step over). */
+type Classified = { decision: Decision | undefined; failReason?: 'breaker-open' }
+
+/** Walks the chain for `loop` and logs what it did to the breakers (a trip, a close) under that loop. */
+async function classify($: EngineInterface, r: Router, loop: string, message: string, channel: string): Promise<Classified> {
   r.calls++
-  return runChain(ioOf($), r.cfg, r.routes, r.steps, r.consent, { message, channel })
+  const notes: ChainNote[] = []
+  const decision = await runChain(ioOf($), r.cfg, r.routes, r.steps, r.consent, { message, channel }, notes)
+  for (const n of notes) {
+    if (n.kind === 'tripped') await record($, r, loop, 'breaker-tripped', { backend: n.step, reason: n.failure })
+    else if (n.kind === 'closed') await record($, r, loop, 'breaker-closed', { backend: n.step })
+  }
+  if (decision !== undefined || !notes.some(n => n.kind === 'skipped')) return { decision }
+  return { decision, failReason: 'breaker-open' }
 }
 
 async function describeStep($: EngineInterface, r: Router, step: StepName): Promise<string> {
@@ -481,7 +506,7 @@ async function record($: EngineInterface, r: Router, loop: string, action: Route
 
 /** A decision's log fields: its cell, confidence, step, the models and the context. */
 function fieldsOf(d: Decision, from: string | undefined, ctx: ContextRead | undefined): LogFields {
-  return { route: d.route, difficulty: d.difficulty, confidence: d.confidence, backend: d.backend, from, to: d.model, ctx: ctx?.tokens, labels: d.labels }
+  return { route: d.route, difficulty: d.difficulty, confidence: d.confidence, backend: d.backend, from, to: d.model, ctx: ctx?.tokens, labels: d.labels, skipped: d.skipped }
 }
 
 type MainInput = Before & {
@@ -798,10 +823,12 @@ async function checkIdle($: EngineInterface, r: Router): Promise<void> {
 // hooks/register.tsx calls these from the plugin's one hook per shared event,
 // each isolated there: a throw leaves the request as the engine had it.
 
-/** session.start: clear an old status entry, register /route. */
-export async function routerSessionStart($: EngineInterface): Promise<void> {
+/** session.start: clear an old status entry, register /route, read the breakers a previous session left. */
+export async function routerSessionStart($: EngineInterface, r?: Router): Promise<void> {
   // Clear the status entry an older jev-router (< 0.2.1) may have left behind.
   $.ui.status(undefined)
+  // Never fails: a store that rejects leaves every breaker closed.
+  if (r) await r.steps.breakers.load(ioOf($))
   await $.command.register({
     name: 'route',
     description:
@@ -853,11 +880,11 @@ async function routerPrompt($: EngineInterface, r: Router, e: PromptSubmitIn): P
     return undefined
   }
 
-  const d = await classify($, r, e.text, 'claude-code main loop')
+  const { decision: d, failReason } = await classify($, r, 'main', e.text, 'claude-code main loop')
   // The model before the decision: the last request's, the loop's last decision's, else the session's own.
   const currentModel = r.mainModel ?? previous?.model ?? (await sessionModel($))
   if (!d) {
-    await record($, r, 'main', 'classifier-failed', { from: currentModel, ctx: r.contextKnown ? r.contextTokens : undefined })
+    await record($, r, 'main', 'classifier-failed', { from: currentModel, ctx: r.contextKnown ? r.contextTokens : undefined, reason: failReason })
     return undefined
   }
   const ctx = await readContext($, r)
@@ -919,7 +946,7 @@ export async function routerTurnStart($: EngineInterface, r: Router, e: TurnStar
   }
 
   if (e.text.trim() !== '') {
-    const d = await classify($, r, e.text, 'claude-code subagent turn')
+    const { decision: d, failReason } = await classify($, r, loop, e.text, 'claude-code subagent turn')
     if (d) {
       remember(r.byTurn, e.turnId, d)
       remember(r.byLoop, loop, d)
@@ -927,7 +954,7 @@ export async function routerTurnStart($: EngineInterface, r: Router, e: TurnStar
       const from = spawned?.model
       await record($, r, loop, from === d.model ? 'kept' : 'switched', { ...fieldsOf(d, from, undefined), ...(from === d.model ? { reason: 'same-model' } : {}) })
     } else {
-      await record($, r, loop, 'classifier-failed', { from: spawned?.model })
+      await record($, r, loop, 'classifier-failed', { from: spawned?.model, reason: failReason })
     }
   }
 }
@@ -1057,9 +1084,9 @@ export async function routerSpawn($: EngineInterface, r: Router, e: AgentSpawnIn
     r.spawnFrom.set(d, { from, pinned: true })
     return d
   }
-  const d = await classify($, r, `[${e.subagentType}] ${e.description}\n\n${e.prompt}`, `claude-code subagent spawn: ${e.subagentType}`)
-  // No agent id before the start: a failed spawn classification is logged under `spawn`.
-  if (!d) await record($, r, 'spawn', 'classifier-failed', { from })
+  // No agent id before the start: a spawn's classification is logged under `spawn`.
+  const { decision: d, failReason } = await classify($, r, 'spawn', `[${e.subagentType}] ${e.description}\n\n${e.prompt}`, `claude-code subagent spawn: ${e.subagentType}`)
+  if (!d) await record($, r, 'spawn', 'classifier-failed', { from, reason: failReason })
   else r.spawnFrom.set(d, { from, pinned: false })
   return d
 }
@@ -1180,7 +1207,9 @@ async function command($: EngineInterface, r: Router, args: string): Promise<{ t
   const enabled = await read($, isEnabled)
   const d = await read($, last)
   const chain = cfg.chain.length > 0 ? (await Promise.all(cfg.chain.map(s => describeStep($, r, s)))).join(' → ') : 'none'
+  await r.steps.breakers.load(ioOf($))
   const now = await $.clock.now()
+  const breakers = cfg.chain.map(s => statusLabel(s, r.steps.breakers.get(s), now)).join(' · ')
   const session = [
     consent.preferred ? `using ${consent.preferred} for this session` : '',
     now < consent.stayUntil ? `unrouted for ${Math.ceil((consent.stayUntil - now) / 60_000)} min` : '',
@@ -1201,6 +1230,7 @@ async function command($: EngineInterface, r: Router, args: string): Promise<{ t
     text: [
       `router: ${enabled ? 'on' : 'off'} · profile ${cfg.profile} · main loop ${mode} · fallback ${cfg.fallbackPolicy}${r.pinned ? ` · pinned ${cellName(r.pinned.route, r.pinned.difficulty)}` : ''}`,
       `chain: ${chain}`,
+      ...(cfg.chain.length > 0 ? [`breakers: ${breakers}`] : []),
       `classifier: ${r.calls} call${r.calls === 1 ? '' : 's'} · ${cfg.continuationSkip ? `${r.skipped} skipped (continuation)` : 'continuation skip off'}`,
       ...(session.length > 0 ? [`session: ${session.join(' · ')}`] : []),
       `decision log: ${cfg.decisionLog ? 'on' : 'off'} · /route log [n] shows it, /route log clear empties it, /route log export [path] writes it · /route report [n]`,
