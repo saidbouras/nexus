@@ -1988,7 +1988,9 @@ describe('router: task mode (the default)', () => {
     const w = world(on, { ...replies(labelled('general/medium'), labelled('reasoning/high')), store: {} })
     w.usage.context = 150_000
     await turn($, 'Review this diff', 't1')
-    await w.clock.advance(30 * 60 * 1000)
+    // Past the default 5-minute TTL, well inside 60. The mock clock's advance costs time in proportion
+    // to the span (about 30ms a minute), so a 30-minute span took ~1s locally and blew the 5s limit on CI.
+    await w.clock.advance(10 * 60 * 1000)
     await turn($, 'Now design the sharding scheme', 't2')
     expect(w.sent.at(-1)).toEqual({ model: 'claude-sonnet-5-5', effort: 'medium' })
     expect(taskLog(w).map(e => e.action)).toEqual(['switched', 'escalated'])
