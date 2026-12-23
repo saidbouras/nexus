@@ -18,7 +18,7 @@ import {
   treeRows,
 } from './dash'
 import type { Ctx, El, Route, Row } from './dash'
-import { fmtMoney, parsePrices, stepCost } from './cost'
+import { fmtMoney, parsePrices, stepCost, unpricedWarning } from './cost'
 import { cacheRate, clip, fmtTokens, isTruecolor, palette, pct, prettyModel, pushRoute, spinner, stallText, stalledLoops, toMark } from './hud'
 
 const PANE = 'workflow'
@@ -513,14 +513,22 @@ export const register: Register = on => {
 }
 
 /** The HUD's settings for the shared events: the price table and uplift. */
-export type Hud = { prices: ReturnType<typeof parsePrices>; uplift: number; stallMs: number }
+export type Hud = {
+  prices: ReturnType<typeof parsePrices>
+  uplift: number
+  stallMs: number
+  /** Models already warned about as unpriced, so each gets one toast. */
+  unpricedWarned: Set<string>
+}
 
 export function createHud(options: PluginOptions): Hud {
-  // Empty `prices` means the cited defaults (cost.ts); a model with no price shows —.
+  // Empty `prices` means the cited defaults (cost.ts); a model with no price shows —
+  // and gets one toast (unpricedWarning) the first time it answers.
   return {
     prices: parsePrices(options.prices),
     uplift: typeof options.upliftPct === 'number' ? options.upliftPct : 0,
     stallMs: typeof options.stallMinutes === 'number' && options.stallMinutes >= 0 ? options.stallMinutes * 60_000 : DEFAULT_STALL_MS,
+    unpricedWarned: new Set(),
   }
 }
 
@@ -633,6 +641,18 @@ export async function hudStep($: EngineInterface, h: Hud, e: TurnStepIn, result:
     cacheWrite: loop.cacheWrite + counts.cacheWrite,
     ...(cost !== undefined ? { spend: (loop.spend ?? 0) + cost } : {}),
   }))
+  // An answered request whose model has no price: say so once, not only with a —.
+  if (usage && cost === undefined && !h.unpricedWarned.has(model)) {
+    const warning = unpricedWarning(model, prices)
+    if (warning !== undefined) {
+      h.unpricedWarned.add(model)
+      try {
+        await $.ui.toast(warning)
+      } catch {
+        // ignore: the — and /route report's `unpriced` line still show it
+      }
+    }
+  }
 }
 
 /** agent.spawn, once started: the new loop's label, parent, type and model. */

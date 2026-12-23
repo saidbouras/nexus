@@ -4,7 +4,12 @@ import type { On } from 'claude-code'
 import { formatAt, formatEntry, labelsHint } from './log'
 import { LOG_KEY } from './log'
 import { REPORT_USAGE, USAGE_KEY, USAGE_SESSIONS, defaultExportPath, exportLines, formatReport, mergedUsage, parseSessions } from './report'
+import { DEFAULT_PRICES_UPDATED, pricesLine } from '../hud/cost'
 import type { RouteLogEntry, UsageRecord } from '../../types'
+
+const DAY = 24 * 60 * 60 * 1000
+/** Midnight UTC of the built-in price table's date. */
+const TABLE_DAY = Date.parse(`${DEFAULT_PRICES_UPDATED}T00:00:00Z`)
 
 // The test runtime has a console; the hooks module's environment does not.
 declare const console: { log: (...args: unknown[]) => void }
@@ -136,6 +141,7 @@ describe('router report: /route report', () => {
       '  mystery-9  1 turn 20%  50.0k tokens 1%  in 50.0k · out 0 · cache 0 read / 0 write  no price',
       '  total      5 turns  3.7M tokens  in 1.15M · out 550k · cache 2M read / 0 write  2 consults  $5.00',
       'unpriced: mystery-9 (no entry in prices; left out of the cost, the baseline and the saving)',
+      `prices: built-in table updated ${DEFAULT_PRICES_UPDATED}; 3 entries from the prices setting`,
       'baseline: the same tokens at beta-1 $32.00 (estimate: another model would have used different tokens)',
       'saving: $27.00 (84%)',
       'decisions: 2 switched · 1 escalated · 1 consulted · 1 rerouted · 1 vague · 2 kept/hint',
@@ -154,6 +160,22 @@ describe('router report: /route report', () => {
     expect(text).toContain('decisions: 0 switched · 0 escalated · 0 consulted · 0 rerouted · 0 vague · 0 kept/hint (none in the decision log for these sessions)')
   })
 
+  test('the prices line: the built-in table date, its age when the clock is known, the entries the setting adds', () => {
+    const at = TABLE_DAY + 12 * DAY + 5
+    expect(pricesLine('', at)).toBe(`prices: built-in table updated ${DEFAULT_PRICES_UPDATED} (12 days ago)`)
+    expect(pricesLine(undefined, TABLE_DAY + DAY)).toBe(`prices: built-in table updated ${DEFAULT_PRICES_UPDATED} (1 day ago)`)
+    expect(pricesLine('{"qwen":{"inPerM":0,"outPerM":0}}', at)).toBe(`prices: built-in table updated ${DEFAULT_PRICES_UPDATED} (12 days ago); 1 entry from the prices setting`)
+    // an override counts; an invalid entry is dropped by parsePrices, so it does not
+    expect(pricesLine({ 'opus-5-5': { inPerM: 1, outPerM: 2 }, 'x-1': { inPerM: 1, outPerM: 1 }, bad: { inPerM: -1 } }, at)).toContain('; 2 entries from the prices setting')
+    // unreadable JSON falls back to the defaults (parsePrices), so nothing is added
+    expect(pricesLine('{not json', at)).toBe(`prices: built-in table updated ${DEFAULT_PRICES_UPDATED} (12 days ago)`)
+    // no clock, or one before the table's date: the date alone
+    expect(pricesLine('', undefined)).toBe(`prices: built-in table updated ${DEFAULT_PRICES_UPDATED}`)
+    expect(pricesLine('', TABLE_DAY - DAY)).toBe(`prices: built-in table updated ${DEFAULT_PRICES_UPDATED}`)
+    // formatReport shows it with the clock it is handed
+    expect(formatReport([rec({ session: 's1', model: 'alpha-1', at: T })], [], 10, {}, 'alpha-1', at).split('\n')).toContain(`prices: built-in table updated ${DEFAULT_PRICES_UPDATED} (12 days ago)`)
+  })
+
   test('an unpriced baseline model, or nothing priced, says so', () => {
     expect(formatReport([rec({ session: 's1', model: 'alpha-1', at: T, input: 1_000 })], [], 10, { prices: PRICES }, 'mystery-9')).toContain('baseline: mystery-9 has no price; no saving computed.')
     expect(formatReport([rec({ session: 's1', model: 'mystery-9', at: T, input: 1_000 })], [], 10, { prices: PRICES }, 'beta-1')).toContain('baseline: no priced usage to compare.')
@@ -163,16 +185,18 @@ describe('router report: /route report', () => {
     world(on, {
       [USAGE_KEY]: [rec({ session: 's1', model: 'alpha-1', at: T, turns: 2, input: 1_000_000 }), rec({ session: 's1', model: 'claude-opus-5-5', at: T, turns: 2, input: 1_000_000 })],
       [LOG_KEY]: [entry({ at: T, action: 'escalated' })],
-    })
+    }, TABLE_DAY + 30 * DAY + 3_600_000)
     const run = async (args: string) => ((await $.command.run(command(args))) as { text: string }).text
     const text = await run('report')
     console.log(`\n── /route report (command) ──\n${text}`)
     // alpha $1 + opus (at beta's rates here) $10 = $11; baseline $20; saving $9 (45%)
+    // The clock reads 30 days and an hour after the built-in table's date.
     expect(text.split('\n')).toEqual([
       `router report: 1 session · ${formatAt(T)}`,
       '  alpha-1   2 turns 50%  1M tokens 50%  in 1M · out 0 · cache 0 read / 0 write  $1.00',
       '  opus 5.5  2 turns 50%  1M tokens 50%  in 1M · out 0 · cache 0 read / 0 write  $10.00',
       '  total     4 turns  2M tokens  in 2M · out 0 · cache 0 read / 0 write  $11.00',
+      `prices: built-in table updated ${DEFAULT_PRICES_UPDATED} (30 days ago); 3 entries from the prices setting`,
       'baseline: the same tokens at opus 5.5 $20.00 (estimate: another model would have used different tokens)',
       'saving: $9.00 (45%)',
       'decisions: 0 switched · 1 escalated · 0 consulted · 0 rerouted · 0 vague · 0 kept/hint',

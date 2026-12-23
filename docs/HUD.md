@@ -35,7 +35,7 @@ The band takes a quarter of the terminal's height, and at least 10 rows. When ro
 
 Below 100 columns the layout is compact: shorter labels and fewer table columns (no `STEPS`). From 160 columns the table adds `TURNS`, `IN`, `OUT` and `LAST ACTIVE`.
 
-The estimated cost comes from a price table, not from your bill. A model without a price counts as unknown, and the spend then covers the priced models only.
+The estimated cost comes from a price table, not from your bill. A model without a price counts as unknown, and the spend then covers the priced models only. The first time such a model answers in a session, a toast names it; add it to `prices` (a `0` price for a free local model) to count it. `/route report` shows the date the built-in table was last checked.
 
 ## The pane
 
