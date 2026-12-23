@@ -5,11 +5,14 @@
 // choice to the user in one `$.ui.ask` dialog. Only one dialog is open at a
 // time: a failure of the same step while one is open (subagents spawned
 // together) awaits that same answer. Whatever goes wrong, the result is "no
-// routing" (undefined), never a thrown error.
+// routing" (undefined), never a thrown error. A session under a
+// `localOnlyPaths` glob runs the local step alone and never falls back
+// (egress.ts): that check comes first and overrides every setting above.
 
 import { applyConfidence, routeFor } from './classify'
 import type { RouteMap, RouterConfig, StepName } from './classify'
 import { NotConfigured, isConfigured, runStep, toStepError } from './backends'
+import { LOCAL_ONLY_CHAIN, egressOf, localOnlyIo } from './egress'
 import type { Ask, BreakerNote, Io, StepError, StepState } from './backends'
 import { formatWait } from './breaker'
 import type { RouteDifficulty, RouteEffort, RouteLabel, RouteLabels } from '../../types'
@@ -134,16 +137,21 @@ export async function runChain(
   notes: ChainNote[] = [],
 ): Promise<Decision | undefined> {
   try {
-    if (ask.message.trim() === '' || cfg.chain.length === 0) return undefined
+    // Egress first, before any other setting is read: a local-only session
+    // runs the local step alone, on an Io that cannot reach past localhost,
+    // and never falls back (egress.ts).
+    const egress = await egressOf(io, cfg)
+    const net = egress.localOnly ? localOnlyIo(io) : io
+    const chain = egress.localOnly ? LOCAL_ONLY_CHAIN : cfg.chain
+    if (ask.message.trim() === '' || chain.length === 0) return undefined
     if ((await io.now()) < consent.stayUntil) return undefined
     await st.breakers.load(io)
-    const chain = cfg.chain
     const skipped: StepName[] = []
-    const isAvailable = async (s: StepName) => (await isConfigured(io, cfg, st, s)) && !st.breakers.isOpen(s, await io.now())
-    let i = consent.preferred !== undefined ? Math.max(0, chain.indexOf(consent.preferred)) : 0
+    const isAvailable = async (s: StepName) => (await isConfigured(net, cfg, st, s)) && !st.breakers.isOpen(s, await io.now())
+    let i = !egress.localOnly && consent.preferred !== undefined ? Math.max(0, chain.indexOf(consent.preferred)) : 0
     while (i < chain.length) {
       const step = chain[i] as StepName
-      if (!(await isConfigured(io, cfg, st, step))) {
+      if (!(await isConfigured(net, cfg, st, step))) {
         i++
         continue
       }
@@ -157,7 +165,7 @@ export async function runChain(
       }
       let err: StepError
       try {
-        const c = await runStep(io, cfg, st, step, ask)
+        const c = await runStep(net, cfg, st, step, ask)
         const closed = await st.breakers.settle(io, step, 'ok')
         if (closed) notes.push(closed)
         const { route, difficulty, confidence } = applyConfidence(c, cfg.minConfidence)
@@ -184,7 +192,8 @@ export async function runChain(
       const tripped = await st.breakers.settle(io, step, err.kind)
       if (tripped) notes.push(tripped)
       consent.lastFailure = { step, summary: err.summary }
-      if (cfg.fallbackPolicy === 'never') return undefined
+      // Local only: a failure leaves the request unrouted, whatever `fallbackPolicy` says.
+      if (egress.localOnly || cfg.fallbackPolicy === 'never') return undefined
 
       const rest: StepName[] = []
       for (const s of chain.slice(i + 1)) if (await isAvailable(s)) rest.push(s)

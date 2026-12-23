@@ -52,9 +52,39 @@ When a configured step fails and `fallbackPolicy` is `ask`, a dialog shows a san
 - The TypeSafe key is read from the environment variable named by `jevApiKeyEnv`.
 - Databricks tokens come from the Databricks CLI on demand and are kept in memory for 10 minutes.
 
+## Local-only repositories (`localOnlyPaths`)
+
+The settings above are global: they apply in every repository. `localOnlyPaths` makes the classifier stay on the machine in the repositories you name, and only there.
+
+Set it to a comma list of working-directory globs, for example:
+
+```
+~/work/client-x/**, /srv/regulated-repo, **/internal-*
+```
+
+When the session's working directory is a match, or lies under one, the router uses the local step (Ollama on `localhost:11434`) and nothing else for that session:
+
+- Jev and Haiku are never called. This overrides `chain`, `fallbackPolicy` and any "Use ... for the rest of this session" answer given earlier. The local step runs even if `chain` does not list it.
+- If Ollama is not running, or the local step fails or times out, the request is not routed and stays on the session model. It is never passed on to Jev or Haiku, and no consent dialog is shown.
+- As a second safeguard, the classifier steps run with network access limited to `localhost`, `127.0.0.1` and `::1`. Other HTTP requests, model completions and the Databricks token command are refused.
+- The working directory is checked again for every classification, so changing into or out of a matching directory (a worktree, for example) takes effect on the next prompt.
+- If the working directory cannot be read, the session counts as a match. If a `~` pattern is set and `HOME` cannot be read, it counts as a match too. When in doubt, the prompt stays on the machine.
+
+Pattern rules: `**` spans directories, `*` and `?` match within one directory name, `~` is your home directory, a trailing `/**` changes nothing (a pattern always covers the directory's subtree), and a pattern that does not start with `/`, `~` or a drive letter matches at any depth (`ratp/core` matches `/any/where/ratp/core`). Matching ignores case, so a pattern typed in the wrong case still applies (on a case-sensitive disk it can apply to more directories than you meant, never fewer). Symlinks are not resolved: the pattern is compared with the path the session reports, so list both paths if you open a repository through a symlink. A comma cannot appear inside a pattern.
+
+You can see when it applies:
+
+- The HUD route line shows `egress: local only`, even before the first decision. The collapsed line shows `local only`.
+- `/route status` shows `chain: local (...) (local only: jev and haiku are never called; ...)` and an `egress:` line with the pattern that matched.
+
+Limits: `localOnlyPaths` covers the router's classifier only. The session's own model still gets your prompts as usual, and the `consult` tool still sends its brief to the frontier model through the session's own client (set `consultMax` to `0` to remove it). Empty (the default) means no enforcement, and the router behaves exactly as before.
+
+> **Open product decision (for the maintainer):** the default is unchanged. Out of the box, `chain` is `jev,haiku,local` and nothing is enforced per repository, so a user who never sets `localOnlyPaths` gets the same egress as before this setting existed. Open question: should that stay the default for everyone, or should first-run setup or the consent flow ask the user to name any sensitive repository paths up front? Only the opt-in setting is implemented here. Nothing asks for paths yet.
+
 ## Organisations with a no-third-party policy
 
 - Use only the Databricks gateway and/or the local step: set `chain` to `jev,local` with a `jevUrl`, or `local` alone.
+- To keep prompts on the machine in some repositories only, list them in `localOnlyPaths` (see above). The rules below then apply everywhere else.
 - Do not set the TypeSafe API key variable (otherwise an empty `jevUrl` makes Jev go direct to a third party).
 - Set `fallbackPolicy` to `never` (strictest), or leave it at `ask`.
 - Remove `haiku` from `chain` if your policy excludes sending prompt text to the model provider through the classifier.

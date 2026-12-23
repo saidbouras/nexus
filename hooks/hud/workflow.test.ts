@@ -462,6 +462,8 @@ type Held = {
   last: Decision | null
   routes: RouteMark[]
   enabled?: boolean
+  /** the router's `routerEgress`, when held */
+  egress?: { mode: 'local-only'; why: string } | null
   /** the router's `routerBreakers`, when held */
   breakers?: Record<string, { failures: number; trips: number; openUntil: number; probing: boolean; last?: string }>
   /** every other plugin's key the hud asked for, `plugin.key` */
@@ -479,6 +481,9 @@ const answerState = (on: On, held: Held) => {
     }
     if (e.plugin === 'nexus' && e.key === 'routes') {
       return { value: { value: held.routes, version: ++version } } as never
+    }
+    if (e.plugin === 'nexus' && e.key === 'routerEgress' && held.egress !== undefined) {
+      return { value: { value: held.egress, version: ++version } } as never
     }
     if (e.plugin === 'nexus' && e.key === 'routerBreakers' && held.breakers !== undefined) {
       return { value: { value: held.breakers, version: ++version } } as never
@@ -733,6 +738,36 @@ test('no decision: no route line, no route in the collapsed line', async ($, on)
   expect(snapshot(await ui.drawn()).some(l => l.startsWith('ROUTE'))).toBe(false)
   await ui.press({ key: 'collapse' })
   expect(await ui.find({ key: 'c-route' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('egress: local only shows on the route line, with or without a decision, and on the collapsed line', async ($, on) => {
+  const held: Held = { last: null, routes: [], egress: { mode: 'local-only', why: 'cwd matches ~/work/secret/**' } }
+  answerState(on, held)
+  const clock = await drive($, on)
+  let ui = await mountBand($, 120)
+  // no decision yet: the line is there, saying so
+  let line = snapshot(await ui.drawn()).find(l => l.startsWith('ROUTE '))
+  expect(line).toMatch(/^ROUTE {3}egress: local only +$/)
+  expect(line?.length).toBe(119)
+  await ui.unmount()
+  // a decision: the indicator follows the model and claims its room first
+  held.last = { loop: 'main', route: 'coding', model: OPUS, effort: 'high', confidence: 0.9, backend: 'local', at: clock.now() }
+  for (const cols of [60, 200] as const) {
+    ui = await mountBand($, cols)
+    line = snapshot(await ui.drawn()).find(l => l.startsWith('ROUTE '))
+    expect(line).toMatch(/^ROUTE ▶ +coding +→ ▌ opus 5\.5 {3}egress: local only/)
+    expect(line?.length).toBe(cols - 1)
+    await ui.unmount()
+  }
+  ui = await mountBand($, 200)
+  await ui.press({ key: 'collapse' })
+  expect(await textOf(ui, 'band-line')).toMatch(/^NEXUS [●○] \w+ +│ +local only +│ +→ opus 5\.5/)
+  await ui.unmount()
+  // none held: no indicator
+  held.egress = null
+  ui = await mountBand($, 200)
+  expect(await ui.find({ key: 'route-egress' })).toBeUndefined()
   await ui.unmount()
 })
 

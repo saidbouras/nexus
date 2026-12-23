@@ -54,6 +54,8 @@ export type Io = {
   complete: (request: ModelCompleteRequest) => Promise<ModelCompleteResult>
   /** `$.ui.ask`: rejects when dismissed or headless. */
   ask: AskUser
+  /** `$.session.cwd()`: the session's working directory, undefined (or a rejection) when the engine cannot tell. */
+  cwd: () => Promise<string | undefined>
   /** `$.clock.sleep`: resolves once `ms` has passed. */
   sleep: (ms: number) => Promise<void>
   /** The breakers as stored between sessions (`router.breakers` in `$.store`); rejects when the store does. */

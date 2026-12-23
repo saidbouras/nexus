@@ -56,6 +56,9 @@ export function realIo(opts: RealIoOptions = {}): Io {
   return {
     now: async () => Date.now(),
     sleep: ms => new Promise<void>(resolve => setTimeout(resolve, ms)),
+    cwd: async () => process.cwd(),
+    loadBreakers: async () => undefined,
+    saveBreakers: async () => undefined,
     timeout: <T>(p: Promise<T>, ms: number) =>
       new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => reject(new TimeoutError(ms)), ms)

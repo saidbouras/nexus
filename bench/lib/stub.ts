@@ -65,6 +65,9 @@ export function stubIo(answerFor: AnswerFor, opts: { stepMs?: number; haiku?: bo
     },
     timeout: p => p,
     env: async () => undefined,
+    cwd: async () => undefined,
+    loadBreakers: async () => undefined,
+    saveBreakers: async () => undefined,
     ask: async () => {
       throw new Error('headless')
     },

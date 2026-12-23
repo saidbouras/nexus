@@ -50,6 +50,8 @@ export type Ctx = {
   route: Route | null
   /** the recent decisions, oldest first, the latest included */
   routes: readonly Route[]
+  /** the router enforces local-only egress (`localOnlyPaths`): `egress: local only` on the route line */
+  isLocalOnly?: boolean
   /** the router's classifier breakers not closed: `jev open · retry 3m`, `jev probing` */
   breakers?: readonly string[]
   setMetric: (m: ChartMetric) => unknown
@@ -782,6 +784,15 @@ const freshness = (c: Ctx, r: Route): { fresh: boolean; changed: boolean } => {
   return { fresh, changed: fresh && prev !== undefined && (prev.route !== r.route || prev.model !== r.model) }
 }
 
+/** `egress: local only`: the router sends prompt text to the local classifier step alone this session. */
+const egressGroup = (c: Ctx): Group => ({
+  key: 'route-egress',
+  segs: [
+    { text: 'egress: ', color: c.p.muted },
+    { text: 'local only', color: c.p.info, bold: true },
+  ],
+})
+
 /**
  * The router's decisions, exactly `width` wide:
  * `ROUTE ▶ coding/high → ▌ opus 5.5   high   conf ███▊ 0.82   jev   @main   3s ago     ◆◆◇◆◆`.
@@ -799,11 +810,13 @@ export const routeLine = (el: El, c: Ctx, width: number) => {
   const r = c.route
   const breakers = breakerGroup(c)
   if (r === null) {
-    // No decision yet, a breaker open: the line says so rather than stay blank.
-    if (breakers === undefined) return drawLine(el, 'route', [pad(width)])
-    const head: Group = { key: 'route-core', segs: [{ text: 'ROUTE ', color: c.p.muted, bold: true }, ...breakers.segs.slice(1)] }
-    const w = widthOf([head])
-    return drawLine(el, 'route', w <= width ? [head, pad(width - w)] : [pad(width)])
+    // No decision yet: the line still says the session is local only, or that a breaker is open, rather than stay blank.
+    if (c.isLocalOnly !== true && breakers === undefined) return drawLine(el, 'route', [pad(width)])
+    const head: Group = { key: 'route-core', segs: [{ text: 'ROUTE ', color: c.p.muted, bold: true }, ...(breakers ? breakers.segs.slice(1) : [pad(2)])] }
+    if (widthOf([head]) > width) return drawLine(el, 'route', [pad(width)])
+    const egress = breakers ? { ...egressGroup(c), segs: [pad(3), ...egressGroup(c).segs] } : egressGroup(c)
+    const parts = [head, ...(c.isLocalOnly === true && widthOf([head, egress]) <= width ? [egress] : [])]
+    return drawLine(el, 'route', [...parts, pad(width - widthOf(parts))])
   }
   const { fresh, changed } = freshness(c, r)
   const accent = routeColor(c, r)
@@ -828,6 +841,8 @@ export const routeLine = (el: El, c: Ctx, width: number) => {
   type Opt = { rank: number; part: Group; alt?: Group }
   const action = actionOpt(c, r)
   const opts: Opt[] = [
+    // A privacy boundary: claims its room before anything else on the line.
+    ...(c.isLocalOnly === true ? [{ rank: 0, part: { ...egressGroup(c), segs: [pad(3), ...egressGroup(c).segs] } }] : []),
     ...(action !== undefined && isKept(r) ? [action] : []),
     ...(r.effort !== undefined
       ? [{ rank: 5, part: { key: 'route-effort', segs: [pad(3), { text: r.effort, color: c.p.muted }] } }]
@@ -981,11 +996,19 @@ export const collapsedLine = (el: El, c: Ctx, t: Totals, width: number, expand: 
     pad(2),
     { button: { key: 'hide', label: 'hide', seg: { text: 'hide', color: c.p.faint }, onPress: hide } },
   ]
+  // Local-only egress right after the title, where it fits; it claims the room before the route.
+  let at = 1
+  if (c.isLocalOnly === true) {
+    const egress: Group = { key: 'c-egress', segs: [{ text: 'local only', color: c.p.info, bold: true }] }
+    if (widthOf(segments) + widthOf(buttons) + 3 * segments.length + widthOf([egress]) <= width) {
+      segments.splice(at++, 0, egress)
+    }
+  }
   // The route, after the title, only where the line keeps its narrow ` │ ` gaps with it.
   if (c.route !== null) {
     const route = collapsedRoute(c, c.route)
     if (widthOf(segments) + widthOf(buttons) + 3 * segments.length + widthOf([route]) <= width) {
-      segments.splice(1, 0, route)
+      segments.splice(at, 0, route)
     }
   }
   const textW = widthOf(segments) + widthOf(buttons)

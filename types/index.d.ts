@@ -245,6 +245,17 @@ export type ClassifierBreaker = {
   last?: ClassifierFailure
 }
 
+/**
+ * The router's egress enforcement for this session (`localOnlyPaths`): set
+ * while the working directory matches a pattern (or cannot be told), so only
+ * the local classifier step runs; null when the configured chain applies.
+ */
+export type RouterEgress = {
+  mode: 'local-only'
+  /** Why: `cwd matches <pattern>`, `working directory unknown`, ... */
+  why: string
+}
+
 /** Token use of one model in one session (`router.usage` in the plugin's `$.store`). */
 export type UsageRecord = {
   session: string
@@ -367,6 +378,8 @@ declare module 'claude-code' {
       routerLast: RouterDecision | null
       /** router: false after `/route off` */
       routerEnabled: boolean
+      /** router: local-only egress enforcement, null while none applies */
+      routerEgress: RouterEgress | null
       /** hud: every loop of the session */
       loops: Loop[]
       bandMode: BandMode

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, EventResult, Events, PluginOptions, Register, Timer } from 'claude-code'
 
-import type { BandMode, ChartGroup, ChartMetric, ClassifierBreaker, Loop, ModelUse, RouteMark, RouterDecision, Step, ToolRun } from '../../types'
+import type { BandMode, ChartGroup, ChartMetric, ClassifierBreaker, Loop, ModelUse, RouteMark, RouterDecision, RouterEgress, Step, ToolRun } from '../../types'
 import { hudLabel } from '../router/breaker'
 import {
   activeLoop,
@@ -56,6 +56,8 @@ const routes = atom({ plugin: 'nexus', key: 'routes' } as const, [] as RouteMark
 // default) until it decides or while it is not loaded; `routerEnabled` false after `/route off`.
 const routerLast = atom({ plugin: 'nexus', key: 'routerLast' } as const, null as RouterDecision | null)
 const routerEnabled = atom({ plugin: 'nexus', key: 'routerEnabled' } as const, true)
+// The router's egress enforcement (`localOnlyPaths`): null while none applies.
+const routerEgress = atom({ plugin: 'nexus', key: 'routerEgress' } as const, null as RouterEgress | null)
 // Written by the router when a classifier step's breaker opens or closes.
 const routerBreakers = atom({ plugin: 'nexus', key: 'routerBreakers' } as const, {} as Partial<Record<string, ClassifierBreaker>>)
 
@@ -289,6 +291,15 @@ async function readRoutes($: EngineInterface): Promise<{ route: RouteMark | null
   }
 }
 
+/** Whether the router enforces local-only egress for this session; false when it cannot tell (the router decides, not this). */
+async function readLocalOnly($: EngineInterface): Promise<boolean> {
+  try {
+    return (await read($, routerEgress))?.mode === 'local-only'
+  } catch {
+    return false
+  }
+}
+
 /** `jev open · retry 3m`, one per step not closed, in chain order; none while the router is off. */
 async function readBreakers($: EngineInterface, now: number): Promise<string[]> {
   try {
@@ -329,6 +340,7 @@ async function context($: EngineInterface, hasPrices: boolean, viewing?: string)
     hasPrices,
     route: r.route,
     routes: r.routes,
+    isLocalOnly: await readLocalOnly($),
     breakers: await readBreakers($, now),
     setMetric: m => setMetric($, m),
     setGroup: g => setGroup($, g),
@@ -450,7 +462,7 @@ export const register: Register = on => {
     if (separators) room -= tableRows - 1
     const showModels = nModels > 0 && room >= nModels + 2
     if (showModels) room -= nModels + 2
-    const showRoute = (c.route !== null || (c.breakers?.length ?? 0) > 0) && room >= 1
+    const showRoute = (c.route !== null || c.isLocalOnly === true || (c.breakers?.length ?? 0) > 0) && room >= 1
     if (showRoute) room -= 1
     const showTicker = c.list.some(l => l.tools.length > 0) && room >= 2
 
@@ -505,7 +517,7 @@ export const register: Register = on => {
     const tree = treeRows(c.list)
     // The route (the only live view of the router) claims a row once the table
     // has its head and one row; the table's further rows come after it.
-    const showRoute = (c.route !== null || (c.breakers?.length ?? 0) > 0) && room >= 3
+    const showRoute = (c.route !== null || c.isLocalOnly === true || (c.breakers?.length ?? 0) > 0) && room >= 3
     if (showRoute) room -= 1
     let tableRows = 0
     if (room >= 2) {
