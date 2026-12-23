@@ -1482,6 +1482,10 @@ const replies = (...rs: ModelCompleteResult[]) => {
   let n = 0
   return { complete: () => rs[Math.min(n++, rs.length - 1)] as ModelCompleteResult }
 }
+// A gap past the default cacheTtlMinutes (60): two steps, each within the mock clock's waits per advance.
+const idleHour = async (w: ReturnType<typeof world>) => {
+  for (let k = 0; k < 2; k++) await w.clock.advance(31 * 60 * 1000)
+}
 const taskLog = (w: ReturnType<typeof world>) => (w.stored.filter(x => x.key === LOG_KEY).at(-1)?.value as RouteLogEntry[] | undefined) ?? []
 const lastShown = (w: ReturnType<typeof world>) => w.sets.filter(x => x.key === 'routerLast').at(-1)?.value as Record<string, unknown> | undefined
 // A compacted transcript: the summary as one message.
@@ -1560,7 +1564,7 @@ describe('router: task mode (the default)', () => {
     expect(log[0]?.committed).toBeUndefined()
     expect(log[1]).toMatchObject({ committed: true, to: 'claude-opus-5-5', labels: { specified: 'clear' } })
     const { text } = (await $.command.run(command('status'))) as { text: string }
-    expect(text).toContain('main loop task (switch at conf ≥ 0.75, ctx ≤ 50k, hint, escalation to claude-opus-5-5, cache ttl 5 min) · committed claude-opus-5-5')
+    expect(text).toContain('main loop task (switch at conf ≥ 0.75, ctx ≤ 50k, hint, escalation to claude-opus-5-5, cache ttl 60 min) · committed claude-opus-5-5')
   })
 
   test('a vague prompt with a traceback counts as clear', async ($, on) => {
@@ -1677,7 +1681,7 @@ describe('router: task mode (the default)', () => {
     const w = world(on, { ...replies(labelled('general/medium'), labelled('reasoning/high')), store: {} })
     w.usage.context = 150_000
     await turn($, 'Review this diff', 't1')
-    await w.clock.advance(6 * 60 * 1000)
+    await idleHour(w)
     await turn($, 'Now design the sharding scheme', 't2')
     expect(w.sent.at(-1)).toEqual({ model: 'claude-opus-5-5', effort: 'high' })
     expect(w.prompts[1]?.context).toBeUndefined()
@@ -1687,7 +1691,7 @@ describe('router: task mode (the default)', () => {
     expect(log[2]).toMatchObject({ committed: true, ctx: 150_000 })
   })
 
-  test('within cacheTtlMinutes the commitment holds (escalated); a 60-minute TTL holds it longer', { options: { cacheTtlMinutes: 60 } }, async ($, on) => {
+  test('within cacheTtlMinutes (60 by default) the commitment holds (escalated)', async ($, on) => {
     const w = world(on, { ...replies(labelled('general/medium'), labelled('reasoning/high')), store: {} })
     w.usage.context = 150_000
     await turn($, 'Review this diff', 't1')
@@ -1697,12 +1701,22 @@ describe('router: task mode (the default)', () => {
     expect(taskLog(w).map(e => e.action)).toEqual(['switched', 'escalated'])
   })
 
+  test('cacheTtlMinutes 5 (a 5-minute cache): a 6-minute gap drops the commitment', { options: { cacheTtlMinutes: 5 } }, async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium'), labelled('reasoning/high')), store: {} })
+    w.usage.context = 150_000
+    await turn($, 'Review this diff', 't1')
+    await w.clock.advance(6 * 60 * 1000)
+    await turn($, 'Now design the sharding scheme', 't2')
+    expect(w.sent.at(-1)).toEqual({ model: 'claude-opus-5-5', effort: 'high' })
+    expect(taskLog(w).map(e => e.action)).toEqual(['switched', 'rerouted', 'switched'])
+  })
+
   test('the window guard stays after an idle re-route', { options: { profile: 'databricks', chain: 'haiku' } }, async ($, on) => {
     // sonnet[1m] at 300k: an idle re-route lifts switchMaxContext, not haiku's 200k window
     const w = world(on, { ...replies(labelled('general/medium'), labelled('fast/low')), store: {} })
     w.usage.context = 300_000
     await turn($, 'Review this diff', 't1')
-    await w.clock.advance(10 * 60 * 1000)
+    await idleHour(w)
     await turn($, 'what is 2+2', 't2')
     expect(w.sent.at(-1)).toEqual({ model: DB_SONNET, effort: 'medium' })
     expect(taskLog(w).map(e => e.action)).toEqual(['switched', 'rerouted', 'hint'])
@@ -2173,7 +2187,7 @@ describe('router: task mode, a light session moves up to the medium cell', () =>
   test('an idle re-route no longer re-commits Haiku while the route asks heavier: it moves up and commits Sonnet', async ($, on) => {
     const w = haikuSession(on, 107_000, sonnetAt(0.43), sonnetAt(0.51))
     await promptTurn($, 'p1', 't1', HAIKU, 1)
-    await w.clock.advance(6 * 60 * 1000)
+    await idleHour(w)
     await promptTurn($, 'p2', 't2', HAIKU, 3)
     expect(w.sent.at(-1)).toEqual({ model: SONNET, effort: 'medium' })
     const log = taskLog(w)
@@ -2215,7 +2229,7 @@ describe('router: task mode, a large conversation is not light work', () => {
     const w = world(on, { ...replies(labelled('general/medium'), labelled('fast/low', undefined, 0.82)), session: { messages: [], model: SONNET }, store: {} })
     w.usage.context = ctx
     await promptTurn($, 'p1', 't1', SONNET, 1)
-    await w.clock.advance(6 * 60 * 1000)
+    await idleHour(w)
     await promptTurn($, 'p2', 't2', SONNET, 3)
     return w
   }

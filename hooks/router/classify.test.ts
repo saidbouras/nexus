@@ -390,21 +390,21 @@ describe('classify: tiers, the frontier model and the 0.7.0 settings', () => {
     expect(frontierModel({})).toBe('claude-opus-5-5')
   })
 
-  test('defaults: task, labels, escalation, 5 consults, 5-minute cache', () => {
-    expect(readConfig({})).toMatchObject({ routeMainLoop: 'task', labels: true, escalation: true, consultMax: 5, cacheTtlMinutes: 5 })
-    expect(DEFAULT_CACHE_TTL_MINUTES).toBe(5)
+  test('defaults: task, labels, escalation, 5 consults, 60-minute cache (the 1-hour TTL Claude Code requests)', () => {
+    expect(readConfig({})).toMatchObject({ routeMainLoop: 'task', labels: true, escalation: true, consultMax: 5, cacheTtlMinutes: 60 })
+    expect(DEFAULT_CACHE_TTL_MINUTES).toBe(60)
   })
 
   test('the settings parse; bad values keep the defaults', () => {
-    expect(readConfig({ routeMainLoop: 'adaptive', labels: false, escalation: false, consultMax: 0, cacheTtlMinutes: 60 })).toMatchObject({
+    expect(readConfig({ routeMainLoop: 'adaptive', labels: false, escalation: false, consultMax: 0, cacheTtlMinutes: 5 })).toMatchObject({
       routeMainLoop: 'adaptive',
       labels: false,
       escalation: false,
       consultMax: 0,
-      cacheTtlMinutes: 60,
+      cacheTtlMinutes: 5,
     })
-    expect(readConfig({ labels: 'no', escalation: 0, consultMax: '3', cacheTtlMinutes: 0 })).toMatchObject({ labels: true, escalation: true, consultMax: 5, cacheTtlMinutes: 5 })
-    expect(readConfig({ consultMax: -2, cacheTtlMinutes: -1 })).toMatchObject({ consultMax: 0, cacheTtlMinutes: 5 })
+    expect(readConfig({ labels: 'no', escalation: 0, consultMax: '3', cacheTtlMinutes: 0 })).toMatchObject({ labels: true, escalation: true, consultMax: 5, cacheTtlMinutes: 60 })
+    expect(readConfig({ consultMax: -2, cacheTtlMinutes: -1 })).toMatchObject({ consultMax: 0, cacheTtlMinutes: 60 })
     expect(readConfig({ consultMax: 2.7 }).consultMax).toBe(2)
     expect(readConfig({ routeMainLoop: 'task' }).routeMainLoop).toBe('task')
   })
