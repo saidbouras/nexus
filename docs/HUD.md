@@ -35,7 +35,7 @@ The band takes a quarter of the terminal's height, and at least 10 rows. When ro
 
 Below 100 columns the layout is compact: shorter labels and fewer table columns (no `STEPS`). From 160 columns the table adds `TURNS`, `IN`, `OUT` and `LAST ACTIVE`.
 
-The estimated cost comes from a price table, not from your bill. A model without a price counts as unknown, and the spend then covers the priced models only.
+The estimated cost comes from a price table, not from your bill. A model without a price counts as unknown, and the spend then covers the priced models only. The first time such a model answers in a session, a toast names it; add it to `prices` (a `0` price for a free local model) to count it. `/route report` shows the date the built-in table was last checked.
 
 ## The pane
 
@@ -70,6 +70,7 @@ Before any activity the pane shows `standing by · no activity yet`.
 | `jev` | What decided: `jev`, `haiku`, `local`, `pin` for `/route pin`, or `frontier` for a `nexus:frontier` subagent (put on the frontier model without a classifier call). |
 | `@main` | The loop the decision applies to: `main`, or the name of a subagent. |
 | `now` | The age of the decision (`now`, `12s ago`, `3m ago`). |
+| `jev open · retry 3m` | A classifier step's circuit breaker is open: the step is skipped until then. `jev probing` means the window passed and the next request tries the step again. Drawn in the warning color at the end of the line; with no decision yet, the route line shows it alone. See [Configuration: Circuit breaker](CONFIGURATION.md#circuit-breaker). |
 | `◆◆◇◆…` | The last decisions, up to 12, oldest on the left, each in its model's color. A solid `◆` is a decision at 0.6 confidence or more, a hollow `◇` one below. The number of marks depends on the room left. |
 
 How `switchConfidence`, `hintConfidence`, `switchMaxContext`, `minConfidence` and `clearConfidence` decide these outcomes: [Main-loop routing and the prompt cache](CONFIGURATION.md#main-loop-routing-and-the-prompt-cache).

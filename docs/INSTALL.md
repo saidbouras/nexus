@@ -12,28 +12,40 @@ Commands in `sh` blocks run in a terminal. Commands that start with `/` are type
 
 ## Install
 
+Install a tagged release, not whatever is on `main` today. Release tags are listed at <https://github.com/saidbouras/nexus/tags> (the latest is `v1.1.0`). Review the release you pick before you install it.
+
 ```sh
-claude plugin install nexus --marketplace saidbouras/nexus
+claude plugin install nexus --marketplace 'saidbouras/nexus#v1.1.0'
 ```
 
-This adds the `saidbouras/nexus` marketplace to your user settings, then installs the plugin. The command prints `N userConfig options not yet set`. That is normal: every option has a default, and a session works without any setup.
+The `#v1.1.0` suffix pins the marketplace, and so the plugin, to that git tag. The marketplace is cloned at that ref, `marketplace update` stays on it, and the plugin entry (`"source": "./"`) is read from the same checkout. A full commit SHA works the same way (`'saidbouras/nexus#<40-character sha>'`), and is the stricter choice because a tag can be moved by the repository owner. Quote the argument so your shell does not read `#` as a comment.
+
+This adds the `saidbouras/nexus` marketplace to your user settings at that ref, then installs the plugin. The command prints `N userConfig options not yet set`. That is normal: every option has a default, and a session works without any setup.
 
 The install scope is `user` by default. Use `--scope project` or `--scope local` to install for one project only.
 
 Inside a Claude Code session, the same install is:
 
 ```
-/plugin install nexus --marketplace saidbouras/nexus
+/plugin install nexus --marketplace saidbouras/nexus#v1.1.0
 ```
 
 If you prefer two steps (add the marketplace, then install):
 
 ```sh
-claude plugin marketplace add saidbouras/nexus
+claude plugin marketplace add 'saidbouras/nexus#v1.1.0'
 claude plugin install nexus@nexus
 ```
 
 Then run `/reload-plugins`, or restart Claude Code.
+
+### Always get the latest (unpinned)
+
+```sh
+claude plugin install nexus --marketplace saidbouras/nexus
+```
+
+Without a `#ref`, the marketplace tracks the default branch. Every install and every `marketplace update` takes whatever is on `main` at that moment, with no review step. Use this only if you accept that. If you do, read the diff before each update (see [Update](#update)).
 
 ## Configure
 
@@ -83,7 +95,7 @@ This direct TypeSafe API route has not been tested yet.
 4. Install with the profile settings in one command:
 
    ```sh
-   claude plugin install nexus --marketplace saidbouras/nexus \
+   claude plugin install nexus --marketplace 'saidbouras/nexus#v1.1.0' \
      --config profile=databricks \
      --config jevUrl=https://<workspace>.cloud.databricks.com/ai-gateway/typesafe/v1/systemone \
      --config databricksProfile=<profile>
@@ -114,12 +126,29 @@ Skip `ollama serve` if the Ollama app is already running. Any Ollama model works
 
 ## Update
 
+A pinned install does not move on its own: `claude plugin marketplace update nexus` re-fetches the same ref, so you stay on the release you chose. To move to a newer release, read its [changelog entry](../CHANGELOG.md) and the diff between the two tags (`https://github.com/saidbouras/nexus/compare/v1.1.0...<new tag>`), then remove the marketplace and add it again at the new ref:
+
+```sh
+claude plugin marketplace remove nexus
+claude plugin install nexus --marketplace 'saidbouras/nexus#<new tag>'
+```
+
+Removing the marketplace also removes the plugin, with the options you set through `--config` or `/plugin configure`. Pass them again on the new install (or note them with `/plugin configure nexus@nexus` before removing). Running `marketplace add` again with a different ref while the marketplace exists is refused ("its source doesn't match its extraKnownMarketplaces entry"), so remove first.
+
+If you installed unpinned, an update takes the newest `main`:
+
 ```sh
 claude plugin marketplace update nexus
 claude plugin update nexus@nexus
 ```
 
+Review what changed first, as there is no pin to hold it back: compare your installed version with `main` on GitHub before you run these.
+
 Then run `/reload-plugins`, or restart Claude Code. The same commands work inside a session with the `/plugin` prefix.
+
+### What was checked
+
+Checked with Claude Code 2.1.352 in a throwaway config directory: `claude plugin marketplace add 'saidbouras/nexus#v1.1.0'` and the `--marketplace 'saidbouras/nexus#v1.0.0'` form of `install` clone the repository at that ref and install the version in that checkout (1.1.0 and 1.0.0 respectively); `marketplace update` left the checkout on the tag; adding with a full commit SHA checked out exactly that commit. The `#ref` syntax is not listed in `claude plugin marketplace add --help`, so treat it as behaviour of that version, not a documented guarantee, and re-check after a Claude Code upgrade. Not checked: a commit SHA with `marketplace update`, branch refs, and the in-session `/plugin` forms (only the `claude plugin` terminal commands were run).
 
 ## Disable or uninstall
 

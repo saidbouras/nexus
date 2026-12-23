@@ -316,6 +316,33 @@ test('[1m] matches its base price; an unknown model is —, never a guess', asyn
   await pane.unmount()
 })
 
+test('an unpriced model gets one toast naming it; priced models none', async ($, on) => {
+  const toasts: string[] = []
+  on('ui.toast', async (_$, e) => {
+    toasts.push(String((e as { message?: unknown; text?: unknown }).message ?? (e as { text?: unknown }).text ?? JSON.stringify(e)))
+    return { value: undefined }
+  })
+  await drive($, on)
+  // a3 answers as qwen3.6:35b-a3b, which the default table has no price for
+  expect(toasts).toHaveLength(1)
+  expect(toasts[0]).toContain('no price for qwen3.6:35b-a3b')
+  // a second request on the same model is not warned about again
+  for await (const _chunk of $.turn.step({ turnId: 'a3', index: 5, model: 'qwen3.6:35b-a3b', messageCount: 1, agentId: 'a3' })) {
+    // read to the end
+  }
+  expect(toasts).toHaveLength(1)
+})
+
+test('a toast that fails leaves the step recorded', async ($, on) => {
+  on('ui.toast', async () => {
+    throw new Error('no toast here')
+  })
+  await drive($, on)
+  const pane = await $.ui.mount({ plugin: 'nexus', surface: 'terminal', ...PANE })
+  expect((await textOf(pane, 't-cost-a3'))?.trim()).toBe('—')
+  await pane.unmount()
+})
+
 test('uplift adds its percent to every price', { options: { upliftPct: 10 } }, async ($, on) => {
   await drive($, on)
   const ui = await mountBand($, 120)
@@ -435,6 +462,8 @@ type Held = {
   last: Decision | null
   routes: RouteMark[]
   enabled?: boolean
+  /** the router's `routerBreakers`, when held */
+  breakers?: Record<string, { failures: number; trips: number; openUntil: number; probing: boolean; last?: string }>
   /** every other plugin's key the hud asked for, `plugin.key` */
   others?: string[]
 }
@@ -450,6 +479,9 @@ const answerState = (on: On, held: Held) => {
     }
     if (e.plugin === 'nexus' && e.key === 'routes') {
       return { value: { value: held.routes, version: ++version } } as never
+    }
+    if (e.plugin === 'nexus' && e.key === 'routerBreakers' && held.breakers !== undefined) {
+      return { value: { value: held.breakers, version: ++version } } as never
     }
     if ((e.plugin as string) !== 'nexus') {
       held.others?.push(`${e.plugin}.${e.key}`)
@@ -659,6 +691,39 @@ test('route in the collapsed line only where it fits; in the pane too', async ($
   const pane = await $.ui.mount({ plugin: 'nexus', surface: 'terminal', ...PANE })
   expect(await textOf(pane, 'route-core')).toMatch(/opus 5\.5$/)
   await pane.unmount()
+})
+
+test('route line: an open classifier breaker shows its retry, a half-open one probing; none while closed', async ($, on) => {
+  const { clock, held } = await routed($, on)
+  const now = clock.now()
+  held.breakers = {
+    jev: { failures: 2, trips: 2, openUntil: now + 180_000, probing: false, last: 'timeout' },
+    haiku: { failures: 0, trips: 0, openUntil: 0, probing: false },
+    local: { failures: 2, trips: 1, openUntil: now - 1, probing: false, last: 'network' },
+  }
+  const ui = await mountBand($, 200)
+  const line = snapshot(await ui.drawn()).find(l => l.startsWith('ROUTE '))
+  console.log(`\n── route with breakers at 200 columns ──\n${line}`)
+  expect(line?.length).toBe(199)
+  expect(await textOf(ui, 'route-breaker')).toMatch(/^ +jev open · retry 3m · local probing$/)
+  // last on the line, before the trail
+  expect(line).toMatch(/0\.82 .*now +jev open · retry 3m · local probing +recent [◆◇]+$/)
+  await ui.unmount()
+  held.breakers = { jev: { failures: 0, trips: 0, openUntil: 0, probing: false } }
+  const closed = await mountBand($, 200)
+  expect(await closed.find({ key: 'route-breaker' })).toBeUndefined()
+  await closed.unmount()
+})
+
+test('route line: no decision yet, an open breaker still shows', async ($, on) => {
+  const held: Held = { last: null, routes: [] }
+  answerState(on, held)
+  const clock = await drive($, on)
+  held.breakers = { jev: { failures: 2, trips: 1, openUntil: clock.now() + 45_000, probing: false, last: 'auth' } }
+  const ui = await mountBand($, 120)
+  const line = snapshot(await ui.drawn()).find(l => l.startsWith('ROUTE'))
+  expect(line).toMatch(/^ROUTE jev open · retry 45s +$/)
+  await ui.unmount()
 })
 
 test('no decision: no route line, no route in the collapsed line', async ($, on) => {

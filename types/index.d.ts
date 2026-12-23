@@ -121,6 +121,11 @@ export type RouterDecision = {
  *   without usage, sent with) is not the one the router applied (`expected`,
  *   `actual`; `reason` `answered`, `sent` or `agent.spawn`; `step` the
  *   request's index in its turn). Informational: nothing is changed.
+ * - `breaker-tripped`: a classifier step's circuit breaker opened (`backend`;
+ *   `reason`: the failure kind, e.g. `timeout`, `auth`); the chain skips it
+ *   until the open window ends. `breaker-closed`: a call to it answered again.
+ *   A `classifier-failed` with `reason` `breaker-open` had a step passed over
+ *   by its open breaker; a decision another step made lists those in `skipped`.
  */
 export type RouteLogAction =
   | 'switched'
@@ -138,6 +143,8 @@ export type RouteLogAction =
   | 'overridden'
   | 'followup-failure'
   | 'reconcile-mismatch'
+  | 'breaker-tripped'
+  | 'breaker-closed'
 
 /** One routing outcome as the decision log keeps it. Never any prompt text. */
 export type RouteLogEntry = {
@@ -190,7 +197,10 @@ export type RouteLogEntry = {
   step?: number
   /** `followup-failure`: the prompt's position after the anchor (1 = the next prompt). */
   after?: number
+  /** The classifier steps an open circuit breaker passed over for this decision. */
+  skipped?: ('jev' | 'haiku' | 'local')[]
 }
+
 
 /**
  * Long-run outcome counts per routed cell and model (`router.outcomes` in the
@@ -213,6 +223,26 @@ export type OutcomeRecord = {
   mismatches: number
   /** epoch ms of the last update */
   at: number
+}
+
+/** Why a classifier step failed (backends.ts); `error` is a request the engine refused to send. */
+export type ClassifierFailure = 'timeout' | 'auth' | 'http' | 'network' | 'bad-answer' | 'token' | 'error'
+
+/**
+ * One classifier step's circuit breaker (hooks/router/breaker.ts), kept in
+ * `router.breakers` in the plugin's `$.store` between sessions and in
+ * `routerBreakers` for the HUD.
+ */
+export type ClassifierBreaker = {
+  /** availability failures in a row while closed */
+  failures: number
+  /** trips in a row since the step last answered */
+  trips: number
+  /** `$.clock` ms the open window ends; 0 while closed; past it, half-open */
+  openUntil: number
+  /** half-open: a probe is in flight (this process only) */
+  probing: boolean
+  last?: ClassifierFailure
 }
 
 /** Token use of one model in one session (`router.usage` in the plugin's `$.store`). */
@@ -354,6 +384,8 @@ declare module 'claude-code' {
       tick: number
       /** the router's latest decisions, oldest first, at most 12 */
       routes: RouteMark[]
+      /** router: each classifier step's circuit breaker, written when one opens or closes */
+      routerBreakers: Partial<Record<'jev' | 'haiku' | 'local', ClassifierBreaker>>
     }
   }
 }

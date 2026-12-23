@@ -8,7 +8,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { OutcomeRecord, RouteLogAction, RouteLogEntry, UsageRecord } from '../../types'
-import { fmtMoney, parsePrices, stepCost } from '../hud/cost'
+import { fmtMoney, parsePrices, pricesLine, stepCost } from '../hud/cost'
 import { fmtTokens } from '../hud/hud'
 import { cellName, formatAt, readLog, shortModel } from './log'
 import { readOutcomes } from './outcomes'
@@ -258,6 +258,7 @@ function outcomeSections(rows: readonly OutcomeRow[], totals: readonly OutcomeRe
  * The report text (pure): `records` and `log` as stored, the last `n` sessions,
  * priced with the HUD's table and uplift; the baseline prices the same tokens at
  * `baselineModel`. `outcomes` (the long-run counts) adds its section when not empty.
+ * `now` dates the price table's age; without it only its date shows.
  */
 export function formatReport(
   records: readonly UsageRecord[],
@@ -266,6 +267,7 @@ export function formatReport(
   options: Record<string, unknown> | undefined,
   baselineModel: string,
   outcomes: readonly OutcomeRecord[] = [],
+  now?: number,
 ): string {
   const sessions = sessionsByRecency(records).slice(0, n)
   if (sessions.length === 0) return 'router report: no usage recorded yet.'
@@ -327,6 +329,7 @@ export function formatReport(
   if (unpriced.length > 0) {
     out.push(`unpriced: ${unpriced.map(m => name(m.model)).join(', ')} (no entry in prices; left out of the cost, the baseline and the saving)`)
   }
+  out.push(pricesLine(options?.prices, now))
 
   const base = name(baselineModel)
   const baseline = priced.length > 0 ? priced.reduce((s, m) => s + (stepCost(usageFor(m), baselineModel, prices, uplift) ?? NaN), 0) : undefined
@@ -356,7 +359,13 @@ export async function reportCommand($: EngineInterface, arg: string | undefined,
   if (n === undefined) return REPORT_USAGE
   try {
     const outcomes = await readOutcomes($).catch(() => [])
-    return formatReport(await readUsage($), await readLog($), n, options, baselineModel, outcomes)
+    let now: number | undefined
+    try {
+      now = await $.clock.now()
+    } catch {
+      // no clock: the report shows the price table's date without its age
+    }
+    return formatReport(await readUsage($), await readLog($), n, options, baselineModel, outcomes, now)
   } catch {
     return 'router report: the usage could not be read.'
   }

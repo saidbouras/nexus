@@ -50,6 +50,8 @@ export type Ctx = {
   route: Route | null
   /** the recent decisions, oldest first, the latest included */
   routes: readonly Route[]
+  /** the router's classifier breakers not closed: `jev open · retry 3m`, `jev probing` */
+  breakers?: readonly string[]
   setMetric: (m: ChartMetric) => unknown
   setGroup: (g: ChartGroup) => unknown
 }
@@ -790,11 +792,18 @@ const freshness = (c: Ctx, r: Route): { fresh: boolean; changed: boolean } => {
  * takes what room is left. `▶` and an inverse route mark a fresh decision.
  * A kept decision reads `fast → kept ▌ sonnet 5.5 · ctx 150k · hint opus 5.5`
  * (its action claims room first); a switch adds `switched · ctx 12.0k` after the loop.
+ * A classifier breaker not closed (`jev open · retry 3m`) ends the line, claiming its
+ * room right after the confidence; with no decision yet the line shows it alone.
  */
 export const routeLine = (el: El, c: Ctx, width: number) => {
   const r = c.route
+  const breakers = breakerGroup(c)
   if (r === null) {
-    return drawLine(el, 'route', [pad(width)])
+    // No decision yet, a breaker open: the line says so rather than stay blank.
+    if (breakers === undefined) return drawLine(el, 'route', [pad(width)])
+    const head: Group = { key: 'route-core', segs: [{ text: 'ROUTE ', color: c.p.muted, bold: true }, ...breakers.segs.slice(1)] }
+    const w = widthOf([head])
+    return drawLine(el, 'route', w <= width ? [head, pad(width - w)] : [pad(width)])
   }
   const { fresh, changed } = freshness(c, r)
   const accent = routeColor(c, r)
@@ -843,6 +852,8 @@ export const routeLine = (el: El, c: Ctx, width: number) => {
     },
     { rank: 4, part: { key: 'route-age', segs: [pad(3), { text: fmtAgo(c.now - r.at), color: c.p.muted }] } },
     ...(action !== undefined && !isKept(r) ? [action] : []),
+    // Last on the line, but it claims its room second: an outage outranks the loop and the age.
+    ...(breakers !== undefined ? [{ rank: 2, part: breakers }] : []),
   ]
   // The trail sits on the right, 3 columns clear: it claims 3 marks after the
   // confidence, and whatever room is left over at the end.
@@ -889,6 +900,13 @@ export const routeLine = (el: El, c: Ctx, width: number) => {
   const label = recent ? [{ text: 'recent ', color: c.p.muted }] : []
   const trail: Part[] = trailN > 0 ? [...label, { key: 'route-trail', segs: trailSegs(c, trailN) }] : []
   return drawLine(el, 'route', [...left, pad(width - leftW - widthOf(trail)), ...trail])
+}
+
+/** The open breakers, `jev open · retry 3m`, in the warning colour; undefined while all are closed. */
+const breakerGroup = (c: Ctx): Group | undefined => {
+  const labels = c.breakers ?? []
+  if (labels.length === 0) return undefined
+  return { key: 'route-breaker', segs: [pad(3), { text: labels.join(' · '), color: c.p.warn }] }
 }
 
 /** The collapsed line's route: `→ opus 5.5 ◆◆◇` (`→ kept sonnet 5.5 · hint opus 5.5 ◆◆◇`), the model in its accent. */

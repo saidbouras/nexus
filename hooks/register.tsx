@@ -26,7 +26,7 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     try {
-      await routerSessionStart($)
+      await routerSessionStart($, router)
     } catch {
       // fail open: /route is missing this session, the rest goes on
     }

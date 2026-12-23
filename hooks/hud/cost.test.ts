@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { addCost, DEFAULT_PRICES, emptyTotals, fmtMoney, parsePrices, priceFor, share, stepCost } from './cost'
+import { addCost, DEFAULT_PRICES, DEFAULT_PRICES_UPDATED, emptyTotals, fmtMoney, parsePrices, priceFor, pricesAgeDays, share, stepCost, unpricedWarning } from './cost'
 import type { PriceTable, Usage } from './cost'
 
 const close = (got: unknown, want: number) =>
@@ -130,5 +130,36 @@ describe('cost', () => {
     close(share(c, 'opus'), 0.75)
     expect(share(a, 'opus')).toBe(0)
     expect(JSON.parse(JSON.stringify(c))).toEqual(c)
+  })
+
+  test('the price table date is a real YYYY-MM-DD day, 2026 or later', () => {
+    expect(DEFAULT_PRICES_UPDATED).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    const at = Date.parse(`${DEFAULT_PRICES_UPDATED}T00:00:00Z`)
+    expect(Number.isFinite(at)).toBe(true)
+    // round-trips: no 2026-02-30 that Date would roll over to March
+    expect(new Date(at).toISOString().slice(0, 10)).toBe(DEFAULT_PRICES_UPDATED)
+    // the models this table prices shipped in 2026; a date before that is a typo
+    expect(at).toBeGreaterThanOrEqual(Date.UTC(2026, 0, 1))
+  })
+
+  test('pricesAgeDays: whole days since midnight UTC of the date; undefined for a bad date or an earlier clock', () => {
+    const day = 24 * 60 * 60 * 1000
+    const at = Date.parse('2026-10-18T00:00:00Z')
+    expect(pricesAgeDays(at, '2026-10-18')).toBe(0)
+    expect(pricesAgeDays(at + day - 1, '2026-10-18')).toBe(0)
+    expect(pricesAgeDays(at + 65 * day + 1, '2026-10-18')).toBe(65)
+    expect(pricesAgeDays(at - 1, '2026-10-18')).toBeUndefined()
+    expect(pricesAgeDays(at, 'soon')).toBeUndefined()
+    expect(pricesAgeDays(Number.NaN, '2026-10-18')).toBeUndefined()
+    expect(pricesAgeDays(Date.parse(`${DEFAULT_PRICES_UPDATED}T12:00:00Z`))).toBe(0)
+  })
+
+  test('unpricedWarning: a model with no price gets a warning naming it, a priced one none', () => {
+    const w = unpricedWarning('qwen3.6:35b-a3b', DEFAULT_PRICES)
+    expect(w).toContain('no price for qwen3.6:35b-a3b')
+    expect(w).toContain('`prices`')
+    expect(unpricedWarning('system.ai.claude-opus-5-5[1m]', DEFAULT_PRICES)).toBeUndefined()
+    expect(unpricedWarning('qwen3.6:35b-a3b', parsePrices('{"qwen3.6":{"inPerM":0,"outPerM":0}}'))).toBeUndefined()
+    expect(unpricedWarning('', DEFAULT_PRICES)).toBeUndefined()
   })
 })

@@ -96,12 +96,15 @@ export function labelsHint(labels: RouteLogEntry['labels']): string {
  * An `overridden` or a `reconcile-mismatch` names what was expected and what ran
  * (the classifier's `ms` and the `task` are left to the export and the report):
  * `reconcile-mismatch (answered)  expected opus 5.5 got sonnet 5.5`.
+ * A breaker entry names its step: `11-04 13:32 main  jev  breaker-tripped (timeout)`; a
+ * decision made past an open breaker adds `breaker-open: jev`.
  */
 export function formatEntry(e: RouteLogEntry): string {
   const loop = e.loop.length > 12 ? e.loop.slice(0, 12) : e.loop
+  // A breaker entry has a step and no route: the step alone.
   const route = e.route
     ? [cellName(e.route, e.difficulty), e.confidence !== undefined ? e.confidence.toFixed(2) : '', e.backend ?? ''].filter(Boolean).join(' ')
-    : ''
+    : (e.backend ?? '')
   const action = `${e.action}${e.reason ? ` (${e.reason})` : ''}`
   const from = e.from !== undefined ? shortModel(e.from) : undefined
   const to = e.to !== undefined ? shortModel(e.to) : undefined
@@ -109,7 +112,8 @@ export function formatEntry(e: RouteLogEntry): string {
   const ctx = e.ctx !== undefined ? `ctx ${formatTokens(e.ctx)}` : ''
   const commit = e.committed === true ? 'commit' : ''
   const versus = e.expected !== undefined || e.actual !== undefined ? `expected ${e.expected !== undefined ? shortModel(e.expected) : '?'} got ${e.actual !== undefined ? shortModel(e.actual) : '?'}` : ''
-  return [`${formatAt(e.at)} ${loop}`, route, [action, models].filter(Boolean).join(' '), versus, labelsHint(e.labels), commit, ctx].filter(Boolean).join('  ')
+  const skipped = Array.isArray(e.skipped) && e.skipped.length > 0 ? `breaker-open: ${e.skipped.join(',')}` : ''
+  return [`${formatAt(e.at)} ${loop}`, route, [action, models].filter(Boolean).join(' '), versus, labelsHint(e.labels), commit, skipped, ctx].filter(Boolean).join('  ')
 }
 
 /** `/route log [n]`: a header, then the newest `n` entries, newest first. */
