@@ -65,8 +65,8 @@ Format: symptom, cause, fix. Start with `/route status` and `/plugin`.
 
 ## The fallback dialog appears every turn
 
-- Cause: a configured step fails on every request (wrong `jevUrl`, expired login, Ollama not running) and `fallbackPolicy` is `ask`.
-- Fix: fix the failing step, or choose "for the session" in the dialog, or remove the step from `chain`, or set `fallbackPolicy` to `never` or `auto`.
+- Cause: a configured step fails on every request (wrong `jevUrl`, expired login, Ollama not running) and `fallbackPolicy` is `ask`. The step's circuit breaker opens after two failures in a row, so the dialog then stops for a while; it comes back each time a probe of the step fails, the pause doubling each time up to 15 minutes. A step that answers with something unreadable is up, so it never opens the breaker and the dialog keeps coming.
+- Fix: fix the failing step, or choose "for the session" in the dialog, or remove the step from `chain`, or set `fallbackPolicy` to `never` or `auto`. `/route status` shows each breaker.
 
 ## First Ollama call times out
 
@@ -109,6 +109,7 @@ Format: symptom, cause, fix. Start with `/route status` and `/plugin`.
 
 - Cause: the default `routes` name specific model ids (`claude-*-5-5`, or `system.ai.claude-*-5-5` for `databricks`), which can be retired or unavailable to you. A bad name fails the request.
 - Fix: set `routes` to ids you can call (a partial map merges per category or cell); see [CONFIGURATION.md](CONFIGURATION.md).
+- The repository's weekly `Model staleness check` workflow sends a one-token request to every default id of both profiles and fails when one no longer resolves, so a retired default is usually fixed in a release before you hit it.
 
 ## `routes` seems ignored
 

@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, EventResult, Events, PluginOptions, Register, Timer } from 'claude-code'
 
-import type { BandMode, ChartGroup, ChartMetric, Loop, ModelUse, PlanWindow, RouteMark, RouterDecision, Step, ToolRun } from '../../types'
+import type { BandMode, ChartGroup, ChartMetric, ClassifierBreaker, Loop, ModelUse, PlanWindow, RouteMark, RouterDecision, RouterEgress, Step, ToolRun } from '../../types'
+import { hudLabel } from '../router/breaker'
 import {
   activeLoop,
   agentTable,
@@ -19,7 +20,7 @@ import {
   treeRows,
 } from './dash'
 import type { Ctx, El, Route, Row } from './dash'
-import { fmtMoney, parsePrices, stepCost } from './cost'
+import { fmtMoney, parsePrices, stepCost, unpricedWarning } from './cost'
 import {
   cacheRate,
   clip,
@@ -76,6 +77,10 @@ const planLimits = atom({ plugin: 'nexus', key: 'planLimits' } as const, [] as P
 // default) until it decides or while it is not loaded; `routerEnabled` false after `/route off`.
 const routerLast = atom({ plugin: 'nexus', key: 'routerLast' } as const, null as RouterDecision | null)
 const routerEnabled = atom({ plugin: 'nexus', key: 'routerEnabled' } as const, true)
+// The router's egress enforcement (`localOnlyPaths`): null while none applies.
+const routerEgress = atom({ plugin: 'nexus', key: 'routerEgress' } as const, null as RouterEgress | null)
+// Written by the router when a classifier step's breaker opens or closes.
+const routerBreakers = atom({ plugin: 'nexus', key: 'routerBreakers' } as const, {} as Partial<Record<string, ClassifierBreaker>>)
 
 // The interval handle is not state: a hot reload cancels the old environment's
 // timers, and the next event starts a fresh one when something runs.
@@ -324,6 +329,31 @@ async function readRoutes($: EngineInterface): Promise<{ route: RouteMark | null
   }
 }
 
+/** Whether the router enforces local-only egress for this session; false when it cannot tell (the router decides, not this). */
+async function readLocalOnly($: EngineInterface): Promise<boolean> {
+  try {
+    return (await read($, routerEgress))?.mode === 'local-only'
+  } catch {
+    return false
+  }
+}
+
+/** `jev open · retry 3m`, one per step not closed, in chain order; none while the router is off. */
+async function readBreakers($: EngineInterface, now: number): Promise<string[]> {
+  try {
+    if ((await read($, routerEnabled)) === false) return []
+    const held = await read($, routerBreakers)
+    const out: string[] = []
+    for (const [step, b] of Object.entries(held ?? {})) {
+      const label = b ? hudLabel(step, b, now) : undefined
+      if (label !== undefined) out.push(label)
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
 /**
  * Everything a drawing reads, once per render. `viewing` is the agent whose
  * transcript is on screen (`props.view.agentId`): the route line and trail are
@@ -335,19 +365,22 @@ async function context($: EngineInterface, hasPrices: boolean, viewing?: string)
   const all = await readRoutes($)
   const own = viewing === undefined ? all.routes : all.routes.filter(m => m.loop === viewing)
   const r = viewing === undefined ? all : { route: own[own.length - 1] ?? null, routes: own }
+  const now = await $.clock.now()
   return {
     p: palette(await read($, isPalette16)),
     list: await read($, loops),
     steps: await read($, steps),
     models: await read($, models),
     frame: await read($, tick),
-    now: await $.clock.now(),
+    now,
     metric: metric === 'spend' && !hasPrices ? 'tokens' : metric,
     group: await read($, chartGroup),
     hasPrices,
     route: r.route,
     routes: r.routes,
     plan: await read($, planLimits),
+    isLocalOnly: await readLocalOnly($),
+    breakers: await readBreakers($, now),
     setMetric: m => setMetric($, m),
     setGroup: g => setGroup($, g),
   }
@@ -480,7 +513,7 @@ export const register: Register = on => {
     if (separators) room -= tableRows - 1
     const showModels = nModels > 0 && room >= nModels + 2
     if (showModels) room -= nModels + 2
-    const showRoute = c.route !== null && room >= 1
+    const showRoute = (c.route !== null || c.isLocalOnly === true || (c.breakers?.length ?? 0) > 0) && room >= 1
     if (showRoute) room -= 1
     const showTicker = c.list.some(l => l.tools.length > 0) && room >= 2
 
@@ -536,7 +569,7 @@ export const register: Register = on => {
     const tree = treeRows(c.list)
     // The route (the only live view of the router) claims a row once the table
     // has its head and one row; the table's further rows come after it.
-    const showRoute = c.route !== null && room >= 3
+    const showRoute = (c.route !== null || c.isLocalOnly === true || (c.breakers?.length ?? 0) > 0) && room >= 3
     if (showRoute) room -= 1
     let tableRows = 0
     if (room >= 2) {
@@ -565,14 +598,22 @@ export const register: Register = on => {
 }
 
 /** The HUD's settings for the shared events: the price table and uplift. */
-export type Hud = { prices: ReturnType<typeof parsePrices>; uplift: number; stallMs: number }
+export type Hud = {
+  prices: ReturnType<typeof parsePrices>
+  uplift: number
+  stallMs: number
+  /** Models already warned about as unpriced, so each gets one toast. */
+  unpricedWarned: Set<string>
+}
 
 export function createHud(options: PluginOptions): Hud {
-  // Empty `prices` means the cited defaults (cost.ts); a model with no price shows —.
+  // Empty `prices` means the cited defaults (cost.ts); a model with no price shows —
+  // and gets one toast (unpricedWarning) the first time it answers.
   return {
     prices: parsePrices(options.prices),
     uplift: typeof options.upliftPct === 'number' ? options.upliftPct : 0,
     stallMs: typeof options.stallMinutes === 'number' && options.stallMinutes >= 0 ? options.stallMinutes * 60_000 : DEFAULT_STALL_MS,
+    unpricedWarned: new Set(),
   }
 }
 
@@ -691,6 +732,18 @@ export async function hudStep($: EngineInterface, h: Hud, e: TurnStepIn, result:
     cacheWrite: loop.cacheWrite + counts.cacheWrite,
     ...(cost !== undefined ? { spend: (loop.spend ?? 0) + cost } : {}),
   }))
+  // An answered request whose model has no price: say so once, not only with a —.
+  if (usage && cost === undefined && !h.unpricedWarned.has(model)) {
+    const warning = unpricedWarning(model, prices)
+    if (warning !== undefined) {
+      h.unpricedWarned.add(model)
+      try {
+        await $.ui.toast(warning)
+      } catch {
+        // ignore: the — and /route report's `unpriced` line still show it
+      }
+    }
+  }
 }
 
 /** agent.spawn, once started: the new loop's label, parent, type and model. */

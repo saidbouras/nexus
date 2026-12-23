@@ -27,6 +27,8 @@ claude plugin test .
 
 Add or update a test next to the code you change. There is no separate `tsc` step: Claude Code supplies the engine types to a loaded plugin.
 
+The default model ids and prices go stale. The `Model staleness check` workflow (weekly, or run it from the Actions tab) checks that every default model id still resolves; it needs the `ANTHROPIC_API_KEY`, `DATABRICKS_HOST` and `DATABRICKS_TOKEN` repository secrets and skips a profile whose secrets are missing. When you re-check the price table in `hooks/hud/cost.ts`, update `DEFAULT_PRICES_UPDATED` too.
+
 ## Code style
 
 - TypeScript, small pure functions, tests for pure logic.

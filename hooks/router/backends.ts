@@ -29,6 +29,11 @@ import {
   truncatePrompt,
 } from './classify'
 import type { Classification, RouterConfig, StepName } from './classify'
+import { STEPS } from './classify'
+import { CLOSED, admit, parseBreakers, release, settle, status, transition } from './breaker'
+import type { Breaker, FailureKind } from './breaker'
+
+export type { FailureKind }
 
 export const TOKEN_TTL_MS = 10 * 60 * 1000
 export const OLLAMA_TAGS_URL = 'http://localhost:11434/api/tags'
@@ -49,6 +54,14 @@ export type Io = {
   complete: (request: ModelCompleteRequest) => Promise<ModelCompleteResult>
   /** `$.ui.ask`: rejects when dismissed or headless. */
   ask: AskUser
+  /** `$.session.cwd()`: the session's working directory, undefined (or a rejection) when the engine cannot tell. */
+  cwd: () => Promise<string | undefined>
+  /** `$.clock.sleep`: resolves once `ms` has passed. */
+  sleep: (ms: number) => Promise<void>
+  /** The breakers as stored between sessions (`router.breakers` in `$.store`); rejects when the store does. */
+  loadBreakers: () => Promise<unknown>
+  /** Stores the breakers (when `persist`) and shows them to the HUD; rejects when either write does. */
+  saveBreakers: (b: Readonly<Record<StepName, Breaker>>, persist: boolean) => Promise<void>
 }
 
 /** What one classification is asked about: the latest message and where it came from. */
@@ -64,8 +77,6 @@ export class TimeoutError extends Error {
 
 /** Thrown by a step that turns out not to be configured: the chain skips it silently, as if never listed. */
 export class NotConfigured extends Error {}
-
-export type FailureKind = 'timeout' | 'auth' | 'http' | 'network' | 'bad-answer' | 'token' | 'error'
 
 /** A configured step that failed; `summary` is what the consent dialog and /route status show. */
 export class StepError extends Error {
@@ -268,8 +279,47 @@ export class TokenCache {
   }
 }
 
+/** Statuses worth one more try: the service is up but busy. */
+const RETRY_STATUSES: ReadonlySet<number> = new Set([429, 503])
+/** The wait before that try when the answer names no `Retry-After`. */
+export const RETRY_BACKOFF_MS = 1_000
+/** The least time a retried call is given: no retry starts closer than this to the deadline. */
+export const RETRY_MIN_CALL_MS = 300
+
+/**
+ * How long to wait before retrying a 429 or 503, or undefined for no retry:
+ * the `Retry-After` header (seconds, or an HTTP date), else RETRY_BACKOFF_MS,
+ * and only when the retry still has RETRY_MIN_CALL_MS before `deadline`.
+ */
+export function retryDelay(res: Pick<HttpResponse, 'status' | 'headers'>, now: number, deadline: number): number | undefined {
+  if (!RETRY_STATUSES.has(res.status)) return undefined
+  const header = (res.headers?.['retry-after'] ?? '').trim()
+  let wait = RETRY_BACKOFF_MS
+  if (/^\d+$/.test(header)) wait = Number(header) * 1000
+  else if (header !== '') {
+    const at = Date.parse(header)
+    if (Number.isFinite(at)) wait = Math.max(0, at - now)
+  }
+  return now + wait + RETRY_MIN_CALL_MS <= deadline ? wait : undefined
+}
+
+/**
+ * The SystemOne call: one POST, and one retry of a 429 or 503 when the
+ * deadline leaves room for it (retryDelay). Anything else is the caller's to
+ * judge; a retry that still fails counts once.
+ */
+async function postJev(io: Io, cfg: RouterConfig, tokens: TokenCache, route: JevRoute, body: string, deadline: number): Promise<HttpResponse> {
+  const res = await postJevOnce(io, cfg, tokens, route, body)
+  const wait = retryDelay(res, await io.now(), deadline)
+  if (wait === undefined) return res
+  await io.sleep(wait)
+  // The deadline may have passed meanwhile (the caller gave up): send nothing more.
+  if ((await io.now()) >= deadline) return res
+  return postJevOnce(io, cfg, tokens, route, body)
+}
+
 /** One POST: the gateway with the cached token (a 401 clears it and retries once), the direct API with its key. */
-async function postJev(io: Io, cfg: RouterConfig, tokens: TokenCache, route: JevRoute, body: string): Promise<HttpResponse> {
+async function postJevOnce(io: Io, cfg: RouterConfig, tokens: TokenCache, route: JevRoute, body: string): Promise<HttpResponse> {
   if (route.kind === 'direct') {
     return io.fetch(route.url, {
       method: 'POST',
@@ -293,8 +343,10 @@ export async function classifyJev(io: Io, cfg: RouterConfig, tokens: TokenCache,
   const secrets = () => [tokens.peek(), route.kind === 'direct' ? route.key : undefined]
   let res: HttpResponse
   try {
-    // One deadline over the token CLI, the call and its retry.
-    res = await io.timeout(postJev(io, cfg, tokens, route, jevBody(route, ask, cfg.labels)), timeoutFor(cfg, 'jev'))
+    // One deadline over the token CLI, the call and its retries.
+    const ms = timeoutFor(cfg, 'jev')
+    const deadline = (await io.now()) + ms
+    res = await io.timeout(postJev(io, cfg, tokens, route, jevBody(route, ask, cfg.labels), deadline), ms)
   } catch (err) {
     throw toStepError(err, secrets())
   }
@@ -424,12 +476,99 @@ export async function classifyLocal(io: Io, cfg: RouterConfig, ask: Ask): Promis
 
 // ---------------------------------------------------------------- steps
 
-/** The per-session state the steps keep: the Databricks token and Ollama's reachability. */
+/** What a call did to its step's breaker, for the decision log. */
+export type BreakerNote = { kind: 'tripped'; step: StepName; failure: FailureKind; openMs: number } | { kind: 'closed'; step: StepName }
+
+/**
+ * Each step's circuit breaker (breaker.ts), kept between sessions: read
+ * from the store once (`load`), written back only when a breaker opens or
+ * closes, never on an ordinary call. Every write also shows the state to the
+ * HUD. Store errors are swallowed: the breakers then live for this process.
+ */
+export class Breakers {
+  private state: Record<StepName, Breaker> = { jev: CLOSED, haiku: CLOSED, local: CLOSED }
+  private loading: Promise<void> | undefined
+
+  /** Reads the stored state, once per router; later calls wait for the same read. */
+  load(io: Io): Promise<void> {
+    this.loading ??= (async () => {
+      try {
+        const raw = await io.loadBreakers()
+        this.state = parseBreakers(raw, STEPS, await io.now())
+      } catch {
+        // no store: every breaker starts closed
+      }
+      // A breaker a previous session left open shows on the HUD from the start.
+      if (STEPS.every(s => this.state[s].openUntil === 0)) return
+      try {
+        await io.saveBreakers(this.snapshot(), false)
+      } catch {
+        // the HUD misses it until the next change
+      }
+    })()
+    return this.loading
+  }
+
+  get(step: StepName): Breaker {
+    return this.state[step]
+  }
+
+  snapshot(): Record<StepName, Breaker> {
+    return { ...this.state }
+  }
+
+  /** Whether the breaker keeps `step` out right now (open, or half-open with its probe in flight); changes nothing. */
+  isOpen(step: StepName, now: number): boolean {
+    return !admit(this.state[step], now).ok
+  }
+
+  /** Whether this request may call `step`; a half-open breaker hands its one probe to this request. */
+  admit(step: StepName, now: number): boolean {
+    const { ok, next } = admit(this.state[step], now)
+    this.state[step] = next
+    return ok
+  }
+
+  /** An admitted call that did not run (NotConfigured). */
+  release(step: StepName): void {
+    this.state[step] = release(this.state[step])
+  }
+
+  /** Records a call's outcome; on a trip or a close the state is written through and the note returned. */
+  async settle(io: Io, step: StepName, outcome: 'ok' | FailureKind): Promise<BreakerNote | undefined> {
+    let now: number
+    try {
+      now = await io.now()
+    } catch {
+      this.release(step)
+      return undefined
+    }
+    const before = this.state[step]
+    const after = settle(before, outcome, now)
+    this.state[step] = after
+    const t = transition(before, after)
+    if (t === undefined) return undefined
+    try {
+      await io.saveBreakers(this.snapshot(), true)
+    } catch {
+      // best-effort: the breaker holds in this process
+    }
+    return t === 'closed' ? { kind: 'closed', step } : { kind: 'tripped', step, failure: outcome as FailureKind, openMs: after.openUntil - now }
+  }
+
+  /** The status of `step` now, for /route status and the consent rest. */
+  status(step: StepName, now: number): ReturnType<typeof status> {
+    return status(this.state[step], now)
+  }
+}
+
+/** The per-session state the steps keep: the Databricks token, Ollama's reachability and each step's breaker. */
 export type StepState = {
   tokens: TokenCache
   ollama: OllamaProbe
   /** False once `$.model.complete` turned out missing. */
   hasModelApi: boolean
+  breakers: Breakers
 }
 
 /** Whether `step` can run at all; an unconfigured step is skipped silently. */
