@@ -215,7 +215,7 @@ Here hard coding runs on Opus at `xhigh`, and every `general` cell uses Sonnet w
 
 | Setting | Type | Default | Meaning |
 |---|---|---|---|
-| `prices` | string (JSON) | empty | USD per 1M tokens by model-name substring, e.g. `{"opus-5-5":{"inPerM":4,"outPerM":20,"cacheReadPerM":0.2,"cacheWritePerM":5}}`. Entries override the defaults or add models. Empty uses the built-in defaults: public list prices from the Databricks pricing page for proprietary foundation model serving, converted at $0.07 per DBU; `cacheWritePerM` is the 5-minute cache rate. Plain names (`opus`, `claude-opus-5-5`) and gateway names (`system.ai.claude-opus-5-5`) match the same entry. A model with no price shows a dash. |
+| `prices` | string (JSON) | empty | USD per 1M tokens by model-name substring, e.g. `{"opus-5-5":{"inPerM":4,"outPerM":20,"cacheReadPerM":0.2,"cacheWritePerM":5}}`. Entries override the defaults or add models. Empty uses the built-in defaults: public list prices from the Databricks pricing page for proprietary foundation model serving, converted at $0.07 per DBU; `cacheWritePerM` is the 5-minute cache rate. Plain names (`opus`, `claude-opus-5-5`) and gateway names (`system.ai.claude-opus-5-5`) match the same entry. A model with no price shows a dash, and the HUD shows a toast the first time it answers in a session. `/route report` shows the date the built-in defaults were last checked. |
 | `upliftPct` | number | `0` | Added to every price, in percent, e.g. `10` for a +10% regional or data-residency surcharge. |
 | `stallMinutes` | number | `30` | Minutes without an event before a running subagent gets one stall alert, sent to the main session. `0` turns the alert off. |
 

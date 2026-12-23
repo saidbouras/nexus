@@ -169,6 +169,7 @@ The log is kept in the plugin's own store across sessions, newest 200 entries, a
 
 - Per model: turns and their share, tokens and their share, input, output, cache read and cache write, `consult` calls, and the estimated cost.
 - A total line. Models with no entry in the price table are listed as unpriced and left out of the cost and the saving.
+- A `prices:` line: the date the built-in price table was last checked and how many days ago that was, and how many entries the `prices` setting adds or overrides. An old date means the estimates may no longer match the provider's list prices.
 - A baseline: the same tokens priced at the frontier model (the `reasoning/high` cell, Opus by default), and the saving in dollars and percent. The baseline is an estimate: another model would have used different tokens.
 - Decision counts: switched, escalated, consulted, rerouted, vague, and kept or hint.
 

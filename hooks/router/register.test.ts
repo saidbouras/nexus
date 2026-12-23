@@ -2614,3 +2614,87 @@ describe('router: the nexus:frontier subagent', () => {
     expect(w.completions.length).toBe(1)
   })
 })
+
+// A classifier answering once, then every backend failing (the haiku step's API errors out; jev and local are not configured).
+const OUTAGE: ModelCompleteResult = { isAnswered: false, reason: 'api-error', status: 503, error: 'overloaded_error', usage: USAGE }
+const thenOutage = (first: ModelCompleteResult) => {
+  let n = 0
+  return { complete: () => (n++ === 0 ? first : OUTAGE) }
+}
+
+describe('router: fail open when the classifier chain fails mid-task', () => {
+  test('a model committed by a switch survives a later outage: turn.step stays on it, nothing is re-committed', async ($, on) => {
+    const w = world(on, { ...thenOutage(labelled('coding/high')), store: {} })
+    await turn($, 'Implement the retry policy in the HTTP client', 't1')
+    expect(w.sent.at(-1)).toEqual({ model: 'claude-opus-5-5', effort: 'high' })
+    const shown = w.sets.filter(x => x.key === 'routerLast').length
+    // The next prompt of the same task: every backend fails.
+    await turn($, 'Now add jitter to the backoff', 't2')
+    expect(w.completions.length).toBe(2)
+    // The step is still sent on the committed model (not rewritten to the session's own).
+    expect(w.sent.at(-1)).toEqual({ model: 'claude-opus-5-5', effort: 'high' })
+    // No new decision was published: the commitment is untouched.
+    expect(w.sets.filter(x => x.key === 'routerLast').length).toBe(shown)
+    expect(taskLog(w).map(e => e.action)).toEqual(['switched', 'classifier-failed'])
+    expect(taskLog(w).at(-1)).toMatchObject({ loop: 'main', from: 'claude-opus-5-5' })
+    const { text } = (await $.command.run(command('status'))) as { text: string }
+    expect(text).toContain('· committed claude-opus-5-5')
+    // And it holds across several outages in a row.
+    await turn($, 'And a cap on the retries', 't3')
+    expect(w.sent.at(-1)).toEqual({ model: 'claude-opus-5-5', effort: 'high' })
+    expect(w.prompts.every(p => p.context === undefined)).toBe(true)
+  })
+
+  test('a model committed by keeping the session model survives a later outage: turn.step is not rewritten', async ($, on) => {
+    const w = world(on, { ...thenOutage(labelled('fast/low', undefined, 0.65)), store: {} })
+    await turn($, 'list the files in src', 't1')
+    expect(w.sent).toEqual(UNCHANGED)
+    expect(lastShown(w)).toMatchObject({ action: 'kept', committed: true })
+    await turn($, 'and the tests folder', 't2')
+    expect(w.completions.length).toBe(2)
+    expect(w.sent).toEqual([...UNCHANGED, ...UNCHANGED])
+    expect(taskLog(w).map(e => e.action)).toEqual(['low-confidence', 'classifier-failed'])
+    const { text } = (await $.command.run(command('status'))) as { text: string }
+    expect(text).toContain(`· committed ${SESSION_MODEL}`)
+  })
+
+  test('after the outage ends, the next classified prompt decides again from the same commitment', async ($, on) => {
+    let n = 0
+    const w = world(on, { complete: () => (n++ === 1 ? OUTAGE : labelled('coding/high')), store: {} })
+    await turn($, 'Implement the retry policy in the HTTP client', 't1')
+    await turn($, 'Now add jitter to the backoff', 't2')
+    expect(w.sent.at(-1)).toEqual({ model: 'claude-opus-5-5', effort: 'high' })
+    await turn($, 'Now rename the module', 't3')
+    expect(taskLog(w).map(e => e.action)).toEqual(['switched', 'classifier-failed', 'kept'])
+    expect(w.sent.at(-1)).toEqual({ model: 'claude-opus-5-5', effort: 'high' })
+  })
+
+  test('agent.spawn: a failed classification leaves the spawn as requested, on the main loop commitment or not', async ($, on) => {
+    const w = world(on, { ...thenOutage(labelled('coding/high')), store: {} })
+    await turn($, 'Implement the retry policy in the HTTP client', 't1')
+    const started = (await $.agent.spawn({
+      prompt: 'look up the HTTP client docs',
+      description: 'lookup',
+      subagentType: 'general-purpose',
+      tool_use_id: 'toolu_outage',
+      provider: { plugin: 'engine', tier: 'core' },
+      model: 'claude-haiku-5-5',
+      parentModel: 'claude-opus-5-5',
+      background: false,
+      fork: false,
+    } as never)) as { model: string; agentId?: string }
+    expect(w.completions.length).toBe(2)
+    // Not rewritten: the model it asked for reaches the engine.
+    expect(w.spawned).toEqual(['claude-haiku-5-5'])
+    expect(started.model).toBe('claude-haiku-5-5')
+    expect(taskLog(w).at(-1)).toMatchObject({ loop: 'spawn', action: 'classifier-failed', from: 'claude-haiku-5-5' })
+    // A spawn that named no model keeps the parent's (here the session's), not a default.
+    const bare = await spawn($, 'summarise the module')
+    expect(bare.model).toBe(SESSION_MODEL)
+    expect(w.spawned).toEqual(['claude-haiku-5-5', SESSION_MODEL])
+    // The subagent's first turn is not rewritten either: it was never classified.
+    await $.turn.start({ text: 'look up the HTTP client docs', turnId: 'sa1', agentId: started.agentId })
+    await drain($.turn.step({ turnId: 'sa1', index: 0, model: 'claude-haiku-5-5', effort: 'medium', messageCount: 1, agentId: started.agentId }))
+    expect(w.sent.at(-1)).toEqual({ model: 'claude-haiku-5-5', effort: 'medium' })
+  })
+})

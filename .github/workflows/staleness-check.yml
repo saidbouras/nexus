@@ -1,0 +1,57 @@
+name: Model staleness check
+
+# Once a week, on demand, and on a pull request that touches the ids: every
+# model id the default profiles route to (hooks/router/classify.ts) gets a
+# one-token request, so a renamed, retired or withdrawn model fails here
+# before it fails someone's session. A profile whose secrets are not set is
+# skipped with a notice, not a failure.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   ANTHROPIC_API_KEY                   the anthropic profile (api.anthropic.com)
+#   DATABRICKS_HOST, DATABRICKS_TOKEN   the databricks profile: the workspace URL
+#                                       and a token with EXECUTE on the system.ai
+#                                       Claude model services (Unity AI Gateway)
+
+on:
+  schedule:
+    - cron: '17 6 * * 1' # Mondays 06:17 UTC
+  workflow_dispatch:
+  # also when a pull request changes the default ids or this check (a fork's
+  # pull request gets no secrets, so both profiles skip there)
+  pull_request:
+    paths:
+      - hooks/router/classify.ts
+      - .github/scripts/check-model-ids.ts
+      - .github/workflows/staleness-check.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staleness-check-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  model-ids:
+    name: Model ids still resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: List the model ids checked
+        run: bun .github/scripts/check-model-ids.ts --list
+      - name: Check the anthropic profile
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: bun .github/scripts/check-model-ids.ts --profile anthropic
+      - name: Check the databricks profile
+        # runs even when the anthropic step failed, so one run reports both
+        if: ${{ !cancelled() }}
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: bun .github/scripts/check-model-ids.ts --profile databricks
