@@ -42,8 +42,10 @@ The sketch is illustrative. Columns depend on the version and the terminal width
 Requires Claude Code 2.1.275 or later. In a terminal:
 
 ```sh
-claude plugin install nexus --marketplace saidbouras/nexus
+claude plugin install nexus --marketplace 'saidbouras/nexus#v1.1.0'
 ```
+
+`#v1.1.0` pins the install to that release tag. Without it the install tracks `main`, and every update takes whatever is newest, unreviewed. See [docs/INSTALL.md](docs/INSTALL.md) for pinning and updating.
 
 Add `--config profile=databricks` to preset a setting. The flag can be repeated as `--config KEY=VALUE`.
 
@@ -51,13 +53,13 @@ Other ways to install:
 
 | Where | Command |
 |---|---|
-| Inside Claude Code | `/plugin install nexus --marketplace saidbouras/nexus` |
-| Two steps | `/plugin marketplace add saidbouras/nexus`, then `/plugin install nexus@nexus` |
+| Inside Claude Code | `/plugin install nexus --marketplace saidbouras/nexus#v1.1.0` |
+| Two steps | `/plugin marketplace add saidbouras/nexus#v1.1.0`, then `/plugin install nexus@nexus` |
 | Try without installing | `claude --plugin-dir /path/to/nexus` |
 
 Then run `/reload-plugins` (or restart Claude Code) and check with `/route status`.
 
-Update: `claude plugin marketplace update nexus`, then `claude plugin update nexus@nexus`.
+Update: a pinned install stays on its tag; to move, remove the marketplace and add it at the new tag (see [docs/INSTALL.md](docs/INSTALL.md#update)). An unpinned install updates with `claude plugin marketplace update nexus`, then `claude plugin update nexus@nexus`.
 Uninstall: `claude plugin uninstall nexus@nexus`.
 Settings: `/plugin configure nexus@nexus`.
 
