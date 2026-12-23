@@ -52,6 +52,8 @@ export type Ctx = {
   routes: readonly Route[]
   /** the router enforces local-only egress (`localOnlyPaths`): `egress: local only` on the route line */
   isLocalOnly?: boolean
+  /** the router's classifier breakers not closed: `jev open · retry 3m`, `jev probing` */
+  breakers?: readonly string[]
   setMetric: (m: ChartMetric) => unknown
   setGroup: (g: ChartGroup) => unknown
 }
@@ -801,14 +803,19 @@ const egressGroup = (c: Ctx): Group => ({
  * takes what room is left. `▶` and an inverse route mark a fresh decision.
  * A kept decision reads `fast → kept ▌ sonnet 5.5 · ctx 150k · hint opus 5.5`
  * (its action claims room first); a switch adds `switched · ctx 12.0k` after the loop.
+ * A classifier breaker not closed (`jev open · retry 3m`) ends the line, claiming its
+ * room right after the confidence; with no decision yet the line shows it alone.
  */
 export const routeLine = (el: El, c: Ctx, width: number) => {
   const r = c.route
+  const breakers = breakerGroup(c)
   if (r === null) {
-    // No decision yet: the line still says the session is local only.
-    if (c.isLocalOnly !== true) return drawLine(el, 'route', [pad(width)])
-    const head: Group = { key: 'route-core', segs: [{ text: 'ROUTE ', color: c.p.muted, bold: true }, pad(2)] }
-    const parts = [head, ...(widthOf([head, egressGroup(c)]) <= width ? [egressGroup(c)] : [])]
+    // No decision yet: the line still says the session is local only, or that a breaker is open, rather than stay blank.
+    if (c.isLocalOnly !== true && breakers === undefined) return drawLine(el, 'route', [pad(width)])
+    const head: Group = { key: 'route-core', segs: [{ text: 'ROUTE ', color: c.p.muted, bold: true }, ...(breakers ? breakers.segs.slice(1) : [pad(2)])] }
+    if (widthOf([head]) > width) return drawLine(el, 'route', [pad(width)])
+    const egress = breakers ? { ...egressGroup(c), segs: [pad(3), ...egressGroup(c).segs] } : egressGroup(c)
+    const parts = [head, ...(c.isLocalOnly === true && widthOf([head, egress]) <= width ? [egress] : [])]
     return drawLine(el, 'route', [...parts, pad(width - widthOf(parts))])
   }
   const { fresh, changed } = freshness(c, r)
@@ -860,6 +867,8 @@ export const routeLine = (el: El, c: Ctx, width: number) => {
     },
     { rank: 4, part: { key: 'route-age', segs: [pad(3), { text: fmtAgo(c.now - r.at), color: c.p.muted }] } },
     ...(action !== undefined && !isKept(r) ? [action] : []),
+    // Last on the line, but it claims its room second: an outage outranks the loop and the age.
+    ...(breakers !== undefined ? [{ rank: 2, part: breakers }] : []),
   ]
   // The trail sits on the right, 3 columns clear: it claims 3 marks after the
   // confidence, and whatever room is left over at the end.
@@ -906,6 +915,13 @@ export const routeLine = (el: El, c: Ctx, width: number) => {
   const label = recent ? [{ text: 'recent ', color: c.p.muted }] : []
   const trail: Part[] = trailN > 0 ? [...label, { key: 'route-trail', segs: trailSegs(c, trailN) }] : []
   return drawLine(el, 'route', [...left, pad(width - leftW - widthOf(trail)), ...trail])
+}
+
+/** The open breakers, `jev open · retry 3m`, in the warning colour; undefined while all are closed. */
+const breakerGroup = (c: Ctx): Group | undefined => {
+  const labels = c.breakers ?? []
+  if (labels.length === 0) return undefined
+  return { key: 'route-breaker', segs: [pad(3), { text: labels.join(' · '), color: c.p.warn }] }
 }
 
 /** The collapsed line's route: `→ opus 5.5 ◆◆◇` (`→ kept sonnet 5.5 · hint opus 5.5 ◆◆◇`), the model in its accent. */

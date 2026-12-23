@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { ModelCompleteResult, On } from 'claude-code'
 
 import { Consent, runChain } from './consent'
-import { OllamaProbe, TimeoutError, TokenCache } from './backends'
+import { Breakers, OllamaProbe, TimeoutError, TokenCache } from './backends'
 import type { Io } from './backends'
 import { PROFILE_ROUTES, readConfig } from './classify'
 import { ancestors, egressOf, expandPattern, globToRegExp, isLoopback, localOnlyIo, matchesPath, parsePaths } from './egress'
@@ -145,6 +145,9 @@ function fakeIo(opts: { cwd: string | undefined | Error; home?: string; isOllama
       return { exitCode: 0, stdout: '{"access_token":"tok"}', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
     },
     now: async () => 1_000,
+    sleep: async () => undefined,
+    loadBreakers: async () => undefined,
+    saveBreakers: async () => undefined,
     timeout: async p => p,
     env: async name => (name === 'HOME' ? opts.home : name === 'TYPESAFE_API_KEY' ? API_KEY : undefined),
     complete: async () => {
@@ -164,7 +167,7 @@ function fakeIo(opts: { cwd: string | undefined | Error; home?: string; isOllama
   return { io, violations, fetched, asked }
 }
 
-const steps = () => ({ tokens: new TokenCache(), ollama: new OllamaProbe(), hasModelApi: true })
+const steps = () => ({ tokens: new TokenCache(), ollama: new OllamaProbe(), hasModelApi: true, breakers: new Breakers() })
 const ASK = { message: 'Refactor the payment service', channel: 'claude-code main loop' }
 // Every setting that could send the prompt elsewhere: both jev routes configured, haiku, a fallback without asking.
 const OPEN_CHAINS = ['jev,haiku,local', 'haiku,jev,local', 'jev,haiku', 'haiku', 'jev', 'local,jev,haiku']

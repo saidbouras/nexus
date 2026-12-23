@@ -1,0 +1,80 @@
+name: Benchmark (classifier accuracy)
+
+# Track 1 of the benchmark plan: the router's classifier against the
+# hand-labeled corpus in bench/corpus/classify.jsonl. See bench/README.md.
+#
+# Always runs offline (no secret, no cost): the corpus check and the stub
+# self-check. The live step runs on the weekly schedule and on a manual run,
+# and only for the backends whose secrets are set; the others are reported
+# "not configured" and the job still passes. Add these in Settings > Secrets
+# and variables > Actions:
+#
+#   jev (Databricks gateway): secrets NEXUS_BENCH_JEV_URL (the full SystemOne
+#     URL, https://<workspace>/ai-gateway/typesafe/v1/systemone) and
+#     NEXUS_BENCH_DATABRICKS_TOKEN (a token that can call it: a PAT or a
+#     service principal's OAuth token). Both are needed; one alone skips jev.
+#   jev (TypeSafe API direct, unverified): secret TYPESAFE_API_KEY.
+#   haiku (Anthropic Messages API): secret ANTHROPIC_API_KEY; optional
+#     variable NEXUS_BENCH_HAIKU_MODEL (default claude-haiku-5-5).
+#   local (Ollama): not available on GitHub runners; run it on your machine.
+#
+# Cost of a live run: one classifier call per prompt and backend, about 230
+# calls (a haiku call is about 900 input and at most 256 output tokens).
+
+on:
+  schedule:
+    - cron: '17 5 * * 1' # Mondays 05:17 UTC
+  workflow_dispatch:
+    inputs:
+      backends:
+        description: 'auto (every configured step), stub, or a list such as jev,haiku'
+        default: auto
+        required: false
+      limit:
+        description: 'Only the first N prompts (0 = all)'
+        default: '0'
+        required: false
+  pull_request:
+    paths:
+      - 'bench/**'
+      - 'hooks/router/**'
+      - '.github/workflows/bench-classify.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Validate the corpus and the continuation skips
+        run: bun bench/run-classify.ts --check
+      - name: Stub self-check (the oracle must score 100%)
+        run: bun bench/run-classify.ts --backends stub --out "$RUNNER_TEMP/stub.json"
+      - name: Live backends
+        if: github.event_name != 'pull_request'
+        env:
+          BACKENDS: ${{ inputs.backends || 'auto' }}
+          LIMIT: ${{ inputs.limit || '0' }}
+          NEXUS_BENCH_JEV_URL: ${{ secrets.NEXUS_BENCH_JEV_URL }}
+          DATABRICKS_TOKEN: ${{ secrets.NEXUS_BENCH_DATABRICKS_TOKEN }}
+          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          NEXUS_BENCH_HAIKU_MODEL: ${{ vars.NEXUS_BENCH_HAIKU_MODEL }}
+        run: |
+          # The gateway needs both: without the token there is no Databricks CLI login to fall back on.
+          if [ -z "$NEXUS_BENCH_JEV_URL" ] || [ -z "$DATABRICKS_TOKEN" ]; then unset NEXUS_BENCH_JEV_URL DATABRICKS_TOKEN; fi
+          for v in NEXUS_BENCH_HAIKU_MODEL TYPESAFE_API_KEY ANTHROPIC_API_KEY; do [ -n "${!v}" ] || unset "$v"; done
+          bun bench/run-classify.ts --backends "$BACKENDS" --limit "$LIMIT" | tee summary.txt
+          { echo '### Classifier benchmark'; echo '```'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-classify-results
+          path: bench/results/
+          if-no-files-found: ignore
