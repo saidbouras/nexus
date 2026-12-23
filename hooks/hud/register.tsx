@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, EventResult, Events, PluginOptions, Register, Timer } from 'claude-code'
 
-import type { BandMode, ChartGroup, ChartMetric, ClassifierBreaker, Loop, ModelUse, RouteMark, RouterDecision, RouterEgress, Step, ToolRun } from '../../types'
+import type { BandMode, ChartGroup, ChartMetric, ClassifierBreaker, Loop, ModelUse, PlanWindow, RouteMark, RouterDecision, RouterEgress, Step, ToolRun } from '../../types'
 import { hudLabel } from '../router/breaker'
 import {
   activeLoop,
@@ -10,6 +10,7 @@ import {
   collapsedLine,
   header,
   kpiRow,
+  planRow,
   MAIN,
   modelTable,
   routeLine,
@@ -20,7 +21,25 @@ import {
 } from './dash'
 import type { Ctx, El, Route, Row } from './dash'
 import { fmtMoney, parsePrices, stepCost, unpricedWarning } from './cost'
-import { cacheRate, clip, fmtTokens, isTruecolor, palette, pct, prettyModel, pushRoute, spinner, stallText, stalledLoops, toMark } from './hud'
+import {
+  cacheRate,
+  clip,
+  fmtPlan,
+  fmtTokens,
+  isTruecolor,
+  palette,
+  pct,
+  planLabel,
+  planUsed,
+  prettyModel,
+  pushRoute,
+  samePlan,
+  spinner,
+  stallText,
+  stalledLoops,
+  toMark,
+  toPlanWindows,
+} from './hud'
 
 const PANE = 'workflow'
 const MAX_LOOPS = 50
@@ -52,6 +71,8 @@ const chartGroup = atom({ plugin: 'nexus', key: 'chartGroup' } as const, 'agent'
 const isPalette16 = atom({ plugin: 'nexus', key: 'isPalette16' } as const, false)
 const tick = atom({ plugin: 'nexus', key: 'tick' } as const, 0)
 const routes = atom({ plugin: 'nexus', key: 'routes' } as const, [] as RouteMark[])
+// The subscription's usage windows; empty off a subscription, and then nothing about them is drawn.
+const planLimits = atom({ plugin: 'nexus', key: 'planLimits' } as const, [] as PlanWindow[])
 // Written by this plugin's router module, read here only: `routerLast` is null (the
 // default) until it decides or while it is not loaded; `routerEnabled` false after `/route off`.
 const routerLast = atom({ plugin: 'nexus', key: 'routerLast' } as const, null as RouterDecision | null)
@@ -175,13 +196,16 @@ async function refresh($: EngineInterface): Promise<void> {
     const t = totals(list)
     const active = activeLoop(list)
     const frame = await read($, tick)
+    const plan = await read($, planLimits)
+    const now = plan.length > 0 ? await $.clock.now() : 0
     $.ui.status(
       active === undefined
         ? undefined
         : `NEXUS ${active.status === 'running' ? spinner(frame) : active.status === 'done' ? '✓' : '✗'} ` +
             `${clip(active.label, 20)} ▸ ${prettyModel(active.model)} · ${t.agentsActive}/${t.agents} ag · ` +
             `${fmtTokens(t.tokens)} · ${pct(cacheRate(t.tokensIn, t.cacheRead))}` +
-            (t.spend !== undefined ? ` · ${fmtMoney(t.spend)}` : ''),
+            (t.spend !== undefined ? ` · ${fmtMoney(t.spend)}` : '') +
+            (plan.length > 0 ? ` · ${plan.map(w => `${planLabel(w.kind)} ${fmtPlan(planUsed(w, now))}`).join(' ')}` : ''),
     )
     if (t.isRunning && ticker === undefined) {
       ticker = $.clock.every(TICK_MS, () => {
@@ -202,6 +226,20 @@ const stopTicker = (): void => {
     // ignore
   }
   ticker = undefined
+}
+
+/** Keeps the plan windows of an engine reading (`rateLimits`); redraws only when one moved. Never throws. */
+async function syncPlan($: EngineInterface, rateLimits: unknown): Promise<void> {
+  try {
+    const next = toPlanWindows(rateLimits)
+    if (samePlan(await read($, planLimits), next)) {
+      return
+    }
+    await update($, planLimits, () => next)
+    await refresh($)
+  } catch {
+    // the plan figures are a nicety
+  }
 }
 
 async function onTick($: EngineInterface): Promise<void> {
@@ -340,6 +378,7 @@ async function context($: EngineInterface, hasPrices: boolean, viewing?: string)
     hasPrices,
     route: r.route,
     routes: r.routes,
+    plan: await read($, planLimits),
     isLocalOnly: await readLocalOnly($),
     breakers: await readBreakers($, now),
     setMetric: m => setMetric($, m),
@@ -398,6 +437,14 @@ export const register: Register = on => {
     return result
   }).catch(($, e, next) => next(e))
 
+  // The subscription's windows, pushed by the engine when one moves a whole point.
+  on('session.measure', async ($, e, next) => {
+    if (e.changed.includes('rateLimits')) {
+      await syncPlan($, e.rateLimits)
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   on('turn.complete', async ($, e, next) => {
     // A loop can be heard only at its end (a forked skill raises no
     // agent.spawn; a start held past its bound): its model is the turn's
@@ -444,7 +491,8 @@ export const register: Register = on => {
     if (c.list.length === 0) {
       return (
         <el.Box flexDirection="column">
-          {header(el, c, t, W, {})}
+          {header(el, c, t, W, {}, false)}
+          {c.plan.length > 0 && planRow(el, c, W)}
           <el.Text color={c.p.faint}>standing by · no activity yet</el.Text>
         </el.Box>
       )
@@ -454,6 +502,9 @@ export const register: Register = on => {
     // Fixed: header, rule, kpi 2, rule, rule before the table, table head; then the chart,
     // the table rows (separators when room), by-model, route, ticker.
     let room = rows - 6
+    // The plan has its own row under the header in the pane (the band keeps it in the header).
+    const showPlan = c.plan.length > 0
+    if (showPlan) room -= 1
     const chartH = c.steps.length > 0 ? Math.max(3, Math.min(8, Math.floor(rows / 4))) : 0
     room -= chartH
     const tableRows = Math.min(tree.length, Math.max(1, room))
@@ -468,7 +519,8 @@ export const register: Register = on => {
 
     return (
       <el.Box flexDirection="column" width={W}>
-        {header(el, c, t, W, {})}
+        {header(el, c, t, W, {}, false)}
+        {showPlan && planRow(el, c, W)}
         {rule(el, c, 'r1', W)}
         {kpiRow(el, c, t, W)}
         {rule(el, c, 'r2', W)}
@@ -590,6 +642,12 @@ export async function hudSessionStart($: EngineInterface, h: Hud): Promise<void>
   }
   didSweep = false
   await sweepPane($)
+  // The plan windows the engine already has (a resumed session, a reload); session.measure keeps them.
+  try {
+    await syncPlan($, (await $.session.usage()).rateLimits)
+  } catch {
+    // none yet: the first response brings them
+  }
   startStallWatch($, h.stallMs)
   try {
     // The band's mode and the chart's toggles carry across sessions through the store.
