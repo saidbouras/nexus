@@ -40,7 +40,18 @@
 // conversation from one under way; under way and still unmeasured, the
 // model is kept (`unknown-context`).
 //
-// Every outcome is appended to the decision log (log.ts, `decisionLog`).
+// Every outcome is appended to the decision log (log.ts, `decisionLog`),
+// with the classifier's time (`ms`) and a task id (`task`): one id from the
+// first decision after a cache loss (a /clear, a resume, a compaction, an
+// idle gap) to the next, the commitment's span in `task` mode, subagents and
+// consults included. A main-loop decision that routes the task (a commit or a
+// switch) is its `anchor`; what follows it in the task is logged against it
+// and counted per cell and model in `router.outcomes` (outcomes.ts): a manual
+// override of the session's model (`overridden`), an escalation, a prompt
+// classified `failure` within FOLLOWUP_WINDOW prompts (`followup-failure`).
+// Every applied decision is checked against the model its loop's next
+// answered request ran on (`reconcile-mismatch`, reconcileStep): logging
+// only, never awaited by the request.
 
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, EventResult, Events, On, PluginOptions } from 'claude-code'
@@ -57,6 +68,8 @@ import { isContinuation } from './skip'
 import type { ChainNote, Decision } from './consent'
 import { LOG_CAP, appendLog, cellName, clearLog, formatLog, formatTokens, parseCount, readLog } from './log'
 import { exportCommand, recordUsage, reportCommand } from './report'
+import { FOLLOWUP_WINDOW, markOutcome, recordOutcome, sameModel } from './outcomes'
+import type { OutcomeAnchor, OutcomeKind } from './outcomes'
 
 export { cellName, formatTokens }
 
@@ -191,7 +204,22 @@ export type Router = {
   /** `nexus:frontier` spawn decisions, and the loops they started: never classified. */
   frontier: WeakSet<Decision>
   frontierLoops: Set<string>
+  /** The current task's id (log entries' `task`); undefined until the first entry after a cache loss (ensureTask). */
+  task: string | undefined
+  /** Task ids made by this process, so two made in one millisecond differ. */
+  taskSeq: number
+  /** The current task's last routed main-loop decision (a commit or a switch); the outcomes after it count against it. */
+  anchor: OutcomeAnchor | undefined
+  /** Per loop, the model the router applied, expected on that loop's next answered request (reconcileStep). */
+  expect: Map<string, Expectation>
+  /** The model the engine named on the main loop's last request, before the router's rewrite: the session's model (checkOverride). */
+  sessionSeen: string | undefined
+  /** Log and outcome writes nothing waits on (an override, a mismatch, a follow-up); /route log, report and export wait for them. */
+  notes: Promise<void>
 }
+
+/** An applied decision, to be checked on its loop's next answered request: in `turnId` when given (the main loop's), else the next. */
+type Expectation = { model: string; turnId?: string; task: string | undefined }
 
 export type Pin = { route: RouteLabel; difficulty: RouteDifficulty }
 
@@ -253,12 +281,30 @@ export function createRouter(options: PluginOptions): Router {
     lastMainAt: undefined,
     frontier: new WeakSet(),
     frontierLoops: new Set(),
+    task: undefined,
+    taskSeq: 0,
+    anchor: undefined,
+    expect: new Map(),
+    sessionSeen: undefined,
+    notes: Promise.resolve(),
   }
 }
 
-/** What the escalation layer (hooks/escalate) is configured with: the router's parsed settings and the frontier model. */
-export function escalateConfigOf(r: Router): { escalation: boolean; consultMax: number; frontierModel: string; decisionLog: boolean } {
-  return { escalation: r.cfg.escalation, consultMax: r.cfg.consultMax, frontierModel: frontierModel(r), decisionLog: r.cfg.decisionLog }
+/**
+ * What the escalation layer (hooks/escalate) is configured with: the router's
+ * parsed settings and the frontier model, and, read at each call, the current
+ * task (a consult's entry carries it) and its anchor (a consult counts as an
+ * escalation after it).
+ */
+export function escalateConfigOf(r: Router): { escalation: boolean; consultMax: number; frontierModel: string; decisionLog: boolean; task?: string; anchor?: OutcomeAnchor } {
+  return {
+    escalation: r.cfg.escalation,
+    consultMax: r.cfg.consultMax,
+    frontierModel: frontierModel(r),
+    decisionLog: r.cfg.decisionLog,
+    ...(r.task !== undefined ? { task: r.task } : {}),
+    ...(r.anchor !== undefined && r.anchor.task === r.task ? { anchor: r.anchor } : {}),
+  }
 }
 
 // ---------- adaptive: switch or keep (pure) ----------
@@ -381,20 +427,27 @@ function pinDecision(r: Router, pin: Pin): Decision {
   return { route: pin.route, difficulty: pin.difficulty, model: cell.model, effort: cell.effort, confidence: 1, backend: 'local' }
 }
 
-/** A classification: the decision, or none and why (`breaker-open`: an open breaker passed a step over). */
-type Classified = { decision: Decision | undefined; failReason?: 'breaker-open' }
+/**
+ * A classification: the decision, or none and why (`breaker-open`: an open
+ * breaker passed a step over), and the milliseconds the chain took
+ * (`$.clock`; the consent dialog's wait included).
+ */
+type Classified = { decision: Decision | undefined; failReason?: 'breaker-open'; ms: number }
 
 /** Walks the chain for `loop` and logs what it did to the breakers (a trip, a close) under that loop. */
 async function classify($: EngineInterface, r: Router, loop: string, message: string, channel: string): Promise<Classified> {
   r.calls++
   const notes: ChainNote[] = []
-  const decision = await runChain(ioOf($), r.cfg, r.routes, r.steps, r.consent, { message, channel }, notes)
+  const start = await $.clock.now()
+  const found = await runChain(ioOf($), r.cfg, r.routes, r.steps, r.consent, { message, channel }, notes)
+  const ms = Math.max(0, (await $.clock.now()) - start)
   for (const n of notes) {
     if (n.kind === 'tripped') await record($, r, loop, 'breaker-tripped', { backend: n.step, reason: n.failure })
     else if (n.kind === 'closed') await record($, r, loop, 'breaker-closed', { backend: n.step })
   }
-  if (decision !== undefined || !notes.some(n => n.kind === 'skipped')) return { decision }
-  return { decision, failReason: 'breaker-open' }
+  const decision = found ? { ...found, ms } : undefined
+  if (decision !== undefined || !notes.some(n => n.kind === 'skipped')) return { decision, ms }
+  return { decision, failReason: 'breaker-open', ms }
 }
 
 async function describeStep($: EngineInterface, r: Router, step: StepName): Promise<string> {
@@ -494,7 +547,11 @@ async function sessionIdOf($: EngineInterface, r: Router): Promise<string> {
 async function record($: EngineInterface, r: Router, loop: string, action: RouteLogAction, fields: LogFields = {}): Promise<void> {
   if (!r.cfg.decisionLog) return
   try {
-    const entry: RouteLogEntry = { at: await $.clock.now(), session: await sessionIdOf($, r), loop, action }
+    const at = await $.clock.now()
+    const session = await sessionIdOf($, r)
+    // The current task's, made on the first entry; a caller that names one (`rerouted`, a follow-up, a check) keeps it, even none.
+    const task = 'task' in fields ? fields.task : ensureTask(r, at)
+    const entry: RouteLogEntry = { at, session, loop, action, ...(task !== undefined ? { task } : {}) }
     for (const [k, v] of Object.entries(fields)) if (v !== undefined) (entry as Record<string, unknown>)[k] = v
     const write = r.logWrites.then(() => appendLog($, entry))
     r.logWrites = write.catch(() => undefined)
@@ -504,9 +561,125 @@ async function record($: EngineInterface, r: Router, loop: string, action: Route
   }
 }
 
-/** A decision's log fields: its cell, confidence, step, the models and the context. */
+/** A decision's log fields: its cell, confidence, step, the models, the context and the classifier's time. */
 function fieldsOf(d: Decision, from: string | undefined, ctx: ContextRead | undefined): LogFields {
-  return { route: d.route, difficulty: d.difficulty, confidence: d.confidence, backend: d.backend, from, to: d.model, ctx: ctx?.tokens, labels: d.labels, skipped: d.skipped }
+  return { route: d.route, difficulty: d.difficulty, confidence: d.confidence, backend: d.backend, from, to: d.model, ctx: ctx?.tokens, labels: d.labels, ms: d.ms, skipped: d.skipped }
+}
+
+// ---------- tasks, outcomes and reconciliation ----------
+
+/** The current task's id, made on its first entry: the time in base 36 and this process's count (`rs-1`). */
+function ensureTask(r: Router, at: number): string {
+  if (r.task === undefined) r.task = `${Math.max(0, Math.floor(at)).toString(36)}-${(++r.taskSeq).toString(36)}`
+  return r.task
+}
+
+/** Lets a log or outcome write run on its own; /route log, report and export wait for it (r.notes). Never rejects. */
+function note(r: Router, p: Promise<unknown>): void {
+  r.notes = Promise.all([r.notes, p.catch(() => undefined)]).then(() => undefined)
+}
+
+/** Counts `kind` against the current task's anchor, once per anchor, in `router.outcomes`; nothing waits on it. */
+function countOutcome($: EngineInterface, r: Router, kind: OutcomeKind): void {
+  const a = r.anchor
+  if (!r.cfg.decisionLog || a === undefined || a.task !== r.task || !markOutcome(a, kind)) return
+  note(r, recordOutcome($, a, kind))
+}
+
+/** A main-loop outcome that routes the task: a commit, or a switch (start-medium, start-light, recover-medium included). */
+const isAnchor = (p: Pending): boolean => p.commitTo !== undefined || p.log?.action === 'switched'
+
+/**
+ * Taken when a main-loop decision's turn starts (or its deferred switch
+ * settles): an anchor becomes the task's (its entry's `anchor` names the model it runs, its cell
+ * and model counted `routed`); an applied decision is expected on the turn's
+ * request; an `escalated` one counts as an escalation after the anchor.
+ */
+async function takeMain($: EngineInterface, r: Router, pending: Pending, turnId: string): Promise<void> {
+  const at = await $.clock.now()
+  const task = ensureTask(r, at)
+  if (pending.apply) r.expect.set('main', { model: pending.decision.model, turnId, task })
+  const runs = pending.apply ? pending.decision.model : pending.commitTo
+  if (isAnchor(pending) && runs !== undefined && runs !== UNKNOWN_MODEL) {
+    const d = pending.decision
+    r.anchor = { task, route: d.route, difficulty: d.difficulty, model: runs, prompts: 0, seen: {} }
+    if (pending.log) pending.log = { ...pending.log, fields: { ...pending.log.fields, anchor: runs } }
+    if (r.cfg.decisionLog) note(r, recordOutcome($, r.anchor, 'routed'))
+  }
+  if (pending.log) await record($, r, 'main', pending.log.action, pending.log.fields)
+  if (pending.log?.action === 'escalated') countOutcome($, r, 'escalations')
+}
+
+/**
+ * A main-loop prompt after the task's anchor (classified, failed or a
+ * continuation): within FOLLOWUP_WINDOW of them, the first one classified
+ * with a `failure` label other than `none` (the prompt says something is
+ * failing: a crash, a wrong result, a slow run) is logged `followup-failure`
+ * against the anchor's cell and model. The anchor's own prompt is not one of
+ * them: a task that starts from a bug report is not a failure of its route.
+ */
+function followUp($: EngineInterface, r: Router, d: Decision | undefined): void {
+  const a = r.anchor
+  if (a === undefined || a.task !== r.task) return
+  a.prompts++
+  if (a.prompts > FOLLOWUP_WINDOW) return
+  const failure = d?.labels?.failure
+  if (failure === undefined || failure === 'none' || a.seen.followupFailures) return
+  note(r, record($, r, 'main', 'followup-failure', { route: a.route, difficulty: a.difficulty, to: a.model, reason: failure, after: a.prompts, task: a.task }))
+  countOutcome($, r, 'followupFailures')
+}
+
+/**
+ * Manual override, at a main-loop request: the router never sets the
+ * session's model (it rewrites each request, one step at a time), so the
+ * model the engine names on the request before the rewrite is the session's
+ * own, as `/model` set it. When it differs from the last request's, and
+ * `$.session.model()` agrees with it (else the engine took a fallback model
+ * for this step and the session's is unchanged), the session's model was
+ * changed outside the router; when the router routes the main loop to
+ * another model, that is logged `overridden` (`reason` `unconfirmed` when the
+ * engine could not name the session's model). Routing goes on as before.
+ */
+async function checkOverride($: EngineInterface, r: Router, e: TurnStepIn, routed: Decision | undefined): Promise<void> {
+  const seen = r.sessionSeen
+  if (seen === undefined || typeof e.model !== 'string' || e.model === '') {
+    if (typeof e.model === 'string' && e.model !== '') r.sessionSeen = e.model
+    return
+  }
+  if (sameModel(seen, e.model)) return
+  const named = await sessionModel($)
+  if (named !== undefined && !sameModel(named, e.model)) return
+  r.sessionSeen = e.model
+  if (routed === undefined || sameModel(routed.model, e.model)) return
+  note(r, record($, r, 'main', 'overridden', { from: seen, expected: routed.model, actual: e.model, reason: named === undefined ? 'unconfirmed' : 'session-model' }))
+  countOutcome($, r, 'overrides')
+}
+
+/**
+ * turn.step, once answered (synchronous): the reconciliation check. When the
+ * router applied a decision to this loop (a main-loop turn's, a subagent's
+ * spawn or classified turn, a pin), the loop's next answered request must run
+ * on that model: the model the answer names (`usage.model`), else the one the
+ * request was sent with. Otherwise a `reconcile-mismatch` is logged (the
+ * expected and actual model, the step; no prompt text). One check per applied
+ * decision; logging only, never awaited, never throwing.
+ */
+export function reconcileStep($: EngineInterface, r: Router, request: TurnStepIn, result: TurnStepResult): void {
+  try {
+    const loop = request.agentId ?? 'main'
+    const x = r.expect.get(loop)
+    if (x === undefined) return
+    r.expect.delete(loop)
+    if (x.turnId !== undefined && x.turnId !== request.turnId) return
+    const answered = result.usage?.model
+    const isAnswered = typeof answered === 'string' && answered !== ''
+    const actual = isAnswered ? answered : request.model
+    if (sameModel(x.model, actual)) return
+    note(r, record($, r, loop, 'reconcile-mismatch', { expected: x.model, actual, reason: isAnswered ? 'answered' : 'sent', step: request.index, ...(x.task !== undefined ? { task: x.task } : {}) }))
+    if (loop === 'main') countOutcome($, r, 'mismatches')
+  } catch {
+    // informational: the request went through as it was
+  }
 }
 
 type MainInput = Before & {
@@ -802,11 +975,15 @@ function commit(r: Router, pending: Pending): void {
  */
 async function reroute($: EngineInterface, r: Router, reason: RerouteReason): Promise<void> {
   const was = r.committed
+  // The task ends here: the `rerouted` entry is its last, the next entry starts another.
+  const task = r.task
   r.committed = undefined
   r.lastHint = undefined
+  r.task = undefined
+  r.anchor = undefined
   if (reason === 'idle' || reason === 'compact') r.isCacheCold = true
   if (was !== undefined && r.cfg.routeMainLoop === 'task') {
-    await record($, r, 'main', 'rerouted', { reason, from: was === UNKNOWN_MODEL ? r.mainModel : was, ctx: r.contextKnown ? r.contextTokens : undefined })
+    await record($, r, 'main', 'rerouted', { reason, from: was === UNKNOWN_MODEL ? r.mainModel : was, ctx: r.contextKnown ? r.contextTokens : undefined, task })
   }
 }
 
@@ -876,15 +1053,17 @@ async function routerPrompt($: EngineInterface, r: Router, e: PromptSubmitIn): P
   const previous = r.byLoop.get('main')
   if (r.cfg.continuationSkip && isContinuation(e.text, r.cfg.continuationPhrases)) {
     r.skipped++
+    followUp($, r, undefined)
     await record($, r, 'main', 'continuation', { from: r.mainModel ?? previous?.model, ctx: r.contextKnown ? r.contextTokens : undefined })
     return undefined
   }
 
-  const { decision: d, failReason } = await classify($, r, 'main', e.text, 'claude-code main loop')
+  const { decision: d, failReason, ms } = await classify($, r, 'main', e.text, 'claude-code main loop')
+  followUp($, r, d)
   // The model before the decision: the last request's, the loop's last decision's, else the session's own.
   const currentModel = r.mainModel ?? previous?.model ?? (await sessionModel($))
   if (!d) {
-    await record($, r, 'main', 'classifier-failed', { from: currentModel, ctx: r.contextKnown ? r.contextTokens : undefined, reason: failReason })
+    await record($, r, 'main', 'classifier-failed', { from: currentModel, ctx: r.contextKnown ? r.contextTokens : undefined, ms, reason: failReason })
     return undefined
   }
   const ctx = await readContext($, r)
@@ -914,6 +1093,7 @@ export async function routerTurnStart($: EngineInterface, r: Router, e: TurnStar
   if (r.pinned) {
     const d = pinDecision(r, r.pinned)
     remember(r.byTurn, e.turnId, d)
+    r.expect.set(loop, { model: d.model, turnId: e.turnId, task: r.task })
     await publish($, loop, d, 'pin')
     // A subagent's pin was logged at its spawn.
     if (isMain) await record($, r, 'main', 'pinned', { route: d.route, difficulty: d.difficulty, from: r.mainModel, to: d.model })
@@ -934,7 +1114,7 @@ export async function routerTurnStart($: EngineInterface, r: Router, e: TurnStar
     }
     commit(r, pending)
     await publish($, loop, pending.decision, pending.decision.backend, pending.shown)
-    if (pending.log) await record($, r, loop, pending.log.action, pending.log.fields)
+    await takeMain($, r, pending, e.turnId)
     return
   }
 
@@ -946,15 +1126,16 @@ export async function routerTurnStart($: EngineInterface, r: Router, e: TurnStar
   }
 
   if (e.text.trim() !== '') {
-    const { decision: d, failReason } = await classify($, r, loop, e.text, 'claude-code subagent turn')
+    const { decision: d, failReason, ms } = await classify($, r, loop, e.text, 'claude-code subagent turn')
     if (d) {
       remember(r.byTurn, e.turnId, d)
       remember(r.byLoop, loop, d)
+      r.expect.set(loop, { model: d.model, turnId: e.turnId, task: r.task })
       await publish($, loop, d, d.backend)
       const from = spawned?.model
       await record($, r, loop, from === d.model ? 'kept' : 'switched', { ...fieldsOf(d, from, undefined), ...(from === d.model ? { reason: 'same-model' } : {}) })
     } else {
-      await record($, r, loop, 'classifier-failed', { from: spawned?.model, reason: failReason })
+      await record($, r, loop, 'classifier-failed', { from: spawned?.model, ms, reason: failReason })
     }
   }
 }
@@ -981,7 +1162,7 @@ async function settleDeferred($: EngineInterface, r: Router, e: TurnStepIn): Pro
   }
   commit(r, pending)
   await publish($, 'main', pending.decision, pending.decision.backend, pending.shown)
-  if (pending.log) await record($, r, 'main', pending.log.action, pending.log.fields)
+  await takeMain($, r, pending, e.turnId)
 }
 
 /** turn.step: the request to send, its model/effort rewritten where a decision holds. */
@@ -1002,6 +1183,11 @@ export async function routerStep($: EngineInterface, r: Router, e: TurnStepIn): 
   } catch {
     r.deferred = undefined
     d = undefined
+  }
+  try {
+    if (e.agentId === undefined) await checkOverride($, r, e, d)
+  } catch {
+    // override detection is informational: the request goes on as decided
   }
   if (!d) {
     if (e.agentId === undefined && r.mainModel === undefined) await nameSessionModel($, e.model)
@@ -1085,14 +1271,29 @@ export async function routerSpawn($: EngineInterface, r: Router, e: AgentSpawnIn
     return d
   }
   // No agent id before the start: a spawn's classification is logged under `spawn`.
-  const { decision: d, failReason } = await classify($, r, 'spawn', `[${e.subagentType}] ${e.description}\n\n${e.prompt}`, `claude-code subagent spawn: ${e.subagentType}`)
-  if (!d) await record($, r, 'spawn', 'classifier-failed', { from, reason: failReason })
+  const { decision: d, failReason, ms } = await classify($, r, 'spawn', `[${e.subagentType}] ${e.description}\n\n${e.prompt}`, `claude-code subagent spawn: ${e.subagentType}`)
+  if (!d) await record($, r, 'spawn', 'classifier-failed', { from, ms, reason: failReason })
   else r.spawnFrom.set(d, { from, pinned: false })
   return d
 }
 
+/**
+ * agent.spawn, started: the reconciliation check of a spawn, the model the
+ * subagent started on against the decision's; its first request is expected
+ * on it too (reconcileStep). Nothing waits on the log.
+ */
+function reconcileSpawn($: EngineInterface, r: Router, d: Decision, started: AgentSpawnOut): void {
+  if (started.deny !== undefined) return
+  const loop = started.agentId ?? 'spawn'
+  if (started.agentId !== undefined) r.expect.set(started.agentId, { model: d.model, task: r.task })
+  const actual = started.model
+  if (typeof actual !== 'string' || actual === '' || sameModel(d.model, actual)) return
+  note(r, record($, r, loop, 'reconcile-mismatch', { expected: d.model, actual, reason: 'agent.spawn' }))
+}
+
 /** agent.spawn, once started: keep the decision for the new loop and publish it. */
 export async function routerSpawned($: EngineInterface, r: Router, d: Decision, started: AgentSpawnOut): Promise<void> {
+  reconcileSpawn($, r, d, started)
   if (r.frontier.has(d)) {
     if (started.deny !== undefined) return
     const loop = started.agentId ?? 'spawn'
@@ -1104,6 +1305,7 @@ export async function routerSpawned($: EngineInterface, r: Router, d: Decision, 
       await publish($, started.agentId, d, 'frontier')
     }
     await record($, r, loop, 'escalated', { route: d.route, difficulty: d.difficulty, from: r.spawnFrom.get(d)?.from, to: d.model, reason: 'frontier' })
+    countOutcome($, r, 'escalations')
     return
   }
   if (started.deny === undefined && started.agentId !== undefined) {
@@ -1145,6 +1347,9 @@ function forget(r: Router, reason: string): void {
   r.lastHint = undefined
   r.lastMainAt = undefined
   r.frontierLoops.clear()
+  r.task = undefined
+  r.anchor = undefined
+  r.expect.clear()
 }
 
 /** One category's row of the matrix: `low → model (effort) · medium → … · high → …`. */
@@ -1159,6 +1364,7 @@ function matrixRow(routes: RouteMap, label: RouteLabel): string {
 async function logCommand($: EngineInterface, r: Router, arg: string | undefined): Promise<{ text: string }> {
   try {
     // Let this process's queued writes land first.
+    await r.notes
     await r.logWrites
     if (arg === 'clear') {
       await clearLog($)
@@ -1179,12 +1385,17 @@ async function command($: EngineInterface, r: Router, args: string): Promise<{ t
   const [verb = 'status', arg, level] = words
 
   if (verb === 'log' && arg === 'export') {
+    await r.notes
     await r.logWrites
     const path = args.trim().replace(/^log\s+export\s*/, '')
     return { text: await exportCommand($, path === '' ? undefined : path) }
   }
   if (verb === 'log') return logCommand($, r, arg)
-  if (verb === 'report') return { text: await reportCommand($, arg, { ...r.options }, frontierModel(r)) }
+  if (verb === 'report') {
+    await r.notes
+    await r.logWrites
+    return { text: await reportCommand($, arg, { ...r.options }, frontierModel(r)) }
+  }
 
   if (verb === 'on' || verb === 'off') {
     await update($, isEnabled, () => verb === 'on')

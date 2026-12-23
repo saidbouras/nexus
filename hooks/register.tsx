@@ -3,7 +3,7 @@ import type { Register } from 'claude-code'
 import { createHud, hudSessionStart, hudSpawn, hudStep, hudTurnStart, register as registerHud } from './hud/register'
 import { escalateSessionStart, registerEscalate } from './escalate/register'
 import { register as registerOrchestrator } from './orchestrator/register'
-import { createRouter, escalateConfigOf, observeUsage, registerRouter, routerObserve, routerSessionStart, routerSpawn, routerSpawned, routerStep, routerTurnStart } from './router/register'
+import { createRouter, escalateConfigOf, observeUsage, reconcileStep, registerRouter, routerObserve, routerSessionStart, routerSpawn, routerSpawned, routerStep, routerTurnStart } from './router/register'
 
 // A plugin has one hooks module, and an event is hooked once without a
 // matcher. The router and the HUD both need session.start, turn.start,
@@ -70,6 +70,12 @@ export const register: Register = (on, options) => {
       routerObserve(router, request, result)
     } catch {
       // fail open: the next decision sees the previous size
+    }
+    try {
+      // the model that answered against the one the router applied (logged on a mismatch, never awaited)
+      reconcileStep($, router, request, result)
+    } catch {
+      // ignore: informational only
     }
     try {
       // token use per session and model, for /route report

@@ -6,6 +6,7 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 
 ### Changed
 - Install docs now recommend a pinned install (`--marketplace 'saidbouras/nexus#v1.1.0'`, a release tag or full commit SHA) and keep the unpinned command as an explicit "always latest" option, with the supply-chain caveat and how to move to a newer release.
+- The decision log keeps the newest 1000 entries instead of 200 (`/route log [n]` up to 1000).
 
 ### Added
 - Tests that the router fails open when every classifier backend fails after a model is already committed (`turn.step` stays on the committed model) and on `agent.spawn` (the spawn is not rewritten). They confirmed the existing behaviour; no logic changed.
@@ -14,6 +15,9 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 - CI: a weekly `Model staleness check` workflow (also runnable by hand, and run on a pull request that changes `hooks/router/classify.ts`) sends a one-token request to every model id the `anthropic` and `databricks` profiles route to by default, and fails, naming each id, when one no longer resolves. A profile whose secrets are not set is skipped with a notice.
 - A circuit breaker per classifier step. Two availability failures of a step in a row (timeout, network or HTTP error, token or auth failure) open it, and the chain then skips the step at no cost: no call, no timeout, no dialog. After 1 minute (10 minutes for an auth or token failure) one request probes the step; a success closes the breaker and a failed probe doubles the pause, up to 15 minutes. An unreadable answer never opens it. Under `fallbackPolicy` `ask` the call that trips it says how long the step is paused, and you are not asked again while it stays open. The state is kept in the plugin store (`router.breakers`) across sessions, written only when a breaker opens or closes. `/route status` lists each breaker, the HUD's route line shows `jev open · retry 3m`, and the decision log records `breaker-tripped` and `breaker-closed`. Before this, a Jev outage cost every prompt and every spawn its full 2.5 s timeout.
 - Jev retries a 429 or 503 once, after its `Retry-After` header or 1 second, when that still fits the step's timeout.
+- The decision log records outcomes. Every entry carries `task`, one id from the first decision after a cache loss to the next (the span of one commitment in `task` mode), subagent decisions and `consult` calls included, and a classified decision carries `ms`, the time the classifier chain took. A main-loop decision that routes the task (a commit or a switch) names the model it runs on in `anchor`. New actions: `overridden`, when the session's own model (`/model`) changes to one NEXUS was not routing to; `followup-failure`, when one of the next 3 prompts after a route is classified with a `failure` label other than `none`; `reconcile-mismatch`, when a request ran on another model than the one NEXUS applied (a check on its own hook chain; logging only).
+- `router.outcomes` in the plugin store: counts per routed cell and model (routed, overrides, escalations, follow-up failures, mismatches) that outlast the log's rotation.
+- `/route report` prints the outcomes per routed cell and model: for the reported sessions from the log, with the override, escalation and follow-up failure rates, the median classifier time and an estimated cost per task, and all-time from `router.outcomes`. `/route log export` adds one `outcome` line per cell and model.
 
 ## [1.1.0] - 2026-12-04
 

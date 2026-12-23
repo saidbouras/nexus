@@ -1,7 +1,11 @@
 // nexus router: the decision log. Every main-loop and subagent routing
 // outcome is appended to `router.log` in the plugin's own `$.store` (kept
 // between sessions), newest last, at most LOG_CAP entries. An entry holds
-// the decision's labels, models and sizes, never any prompt text. `/route
+// the decision's labels, models and sizes, never any prompt text. 1000
+// entries is a few weeks of an active session at roughly 0.5 KB each, well
+// within the 4 MiB the engine allows a plugin's store in all; the long-run
+// counts per cell and model survive the rotation in `router.outcomes`
+// (outcomes.ts). `/route
 // log [n]` prints it newest first; `/route log clear` empties it. Writing is
 // best-effort: the caller (register.ts `record`) swallows every error, so a
 // failed write never changes or holds up routing.
@@ -11,7 +15,7 @@ import type { EngineInterface } from 'claude-code'
 import type { RouteDifficulty, RouteLabel, RouteLogEntry } from '../../types'
 
 export const LOG_KEY = 'router.log'
-export const LOG_CAP = 200
+export const LOG_CAP = 1000
 export const LOG_LINES = 20
 
 /** `coding/high`; the category alone for a decision without a difficulty (one made before 0.4.0). */
@@ -89,6 +93,9 @@ export function labelsHint(labels: RouteLogEntry['labels']): string {
  * With 0.7.0's fields, the labels and a commitment follow the action:
  * `11-04 13:32 main  coding/high 0.90 jev  switched opus 5.5 → sonnet 5.5  [clear local snippet]  commit  ctx 12k`
  * (`vague`, `escalated`, `consulted` and `rerouted (idle)` read like any other action).
+ * An `overridden` or a `reconcile-mismatch` names what was expected and what ran
+ * (the classifier's `ms` and the `task` are left to the export and the report):
+ * `reconcile-mismatch (answered)  expected opus 5.5 got sonnet 5.5`.
  * A breaker entry names its step: `11-04 13:32 main  jev  breaker-tripped (timeout)`; a
  * decision made past an open breaker adds `breaker-open: jev`.
  */
@@ -104,8 +111,9 @@ export function formatEntry(e: RouteLogEntry): string {
   const models = from !== undefined && to !== undefined ? (from === to ? from : `${from} → ${to}`) : from !== undefined ? from : to !== undefined ? `→ ${to}` : ''
   const ctx = e.ctx !== undefined ? `ctx ${formatTokens(e.ctx)}` : ''
   const commit = e.committed === true ? 'commit' : ''
+  const versus = e.expected !== undefined || e.actual !== undefined ? `expected ${e.expected !== undefined ? shortModel(e.expected) : '?'} got ${e.actual !== undefined ? shortModel(e.actual) : '?'}` : ''
   const skipped = Array.isArray(e.skipped) && e.skipped.length > 0 ? `breaker-open: ${e.skipped.join(',')}` : ''
-  return [`${formatAt(e.at)} ${loop}`, route, [action, models].filter(Boolean).join(' '), labelsHint(e.labels), commit, skipped, ctx].filter(Boolean).join('  ')
+  return [`${formatAt(e.at)} ${loop}`, route, [action, models].filter(Boolean).join(' '), versus, labelsHint(e.labels), commit, skipped, ctx].filter(Boolean).join('  ')
 }
 
 /** `/route log [n]`: a header, then the newest `n` entries, newest first. */

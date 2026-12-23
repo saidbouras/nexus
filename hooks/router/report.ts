@@ -1,15 +1,17 @@
 // router report: token use per session and model (`router.usage` in $.store),
-// `/route report [n]` and `/route log export [path]`. Usage records and log
-// entries hold token counts, labels and model ids only, never prompt text; the
-// export writes exactly those. Every store write is queued behind this
+// `/route report [n]` and `/route log export [path]`. Usage records, log
+// entries and outcome counts (`router.outcomes`, outcomes.ts) hold token
+// counts, labels and model ids only, never prompt text; the export writes
+// exactly those. Every store write is queued behind this
 // process's others so none is lost; recordUsage swallows every error.
 
 import type { EngineInterface } from 'claude-code'
 
-import type { RouteLogAction, RouteLogEntry, UsageRecord } from '../../types'
+import type { OutcomeRecord, RouteLogAction, RouteLogEntry, UsageRecord } from '../../types'
 import { fmtMoney, parsePrices, pricesLine, stepCost } from '../hud/cost'
 import { fmtTokens } from '../hud/hud'
-import { formatAt, readLog, shortModel } from './log'
+import { cellName, formatAt, readLog, shortModel } from './log'
+import { readOutcomes } from './outcomes'
 
 export const USAGE_KEY = 'router.usage'
 export const USAGE_SESSIONS = 50
@@ -126,12 +128,147 @@ const COUNTED: readonly (readonly [string, readonly RouteLogAction[]])[] = [
   ['kept/hint', ['kept', 'hint']],
 ]
 
+/** One routed cell and model's outcomes: how many anchors, and how many of them were followed by each outcome. */
+export type OutcomeRow = {
+  route: string
+  difficulty?: string
+  model: string
+  routed: number
+  overrides: number
+  escalations: number
+  followupFailures: number
+  mismatches: number
+  /** the median classifier time of the anchors that carry one */
+  medianMs?: number
+  /** the median cost per anchor: its session's usage of the model, split evenly across that session's anchors on it */
+  medianCost?: number
+}
+
+type Prices = ReturnType<typeof parsePrices>
+
+function median(xs: readonly number[]): number | undefined {
+  if (xs.length === 0) return undefined
+  const s = [...xs].sort((a, b) => a - b)
+  const mid = Math.floor(s.length / 2)
+  return s.length % 2 === 1 ? (s[mid] as number) : ((s[mid - 1] as number) + (s[mid] as number)) / 2
+}
+
+/** An entry that counts as an escalation after an anchor: the directive, a frontier subagent, an answered consult. */
+const isEscalation = (e: RouteLogEntry) => e.action === 'escalated' || (e.action === 'consulted' && e.reason === undefined)
+
+/**
+ * The per cell and model outcomes the log holds (pure): each anchor (a main
+ * entry with `anchor`) and what followed it in its session and task, up to
+ * the next anchor; each outcome counted once per anchor. Entries without a
+ * `task` (made before 1.2.0) are left out. The cost joins `router.usage`: a
+ * session's cost on the anchor's model, split across that session's anchors
+ * on it (an estimate: the session's other turns on that model are in it).
+ */
+export function outcomeRows(log: readonly RouteLogEntry[], records: readonly UsageRecord[], prices: Prices, uplift: number): OutcomeRow[] {
+  type Anchor = { e: RouteLogEntry; model: string; overrides: boolean; escalations: boolean; followupFailures: boolean; mismatches: boolean }
+  const anchors: Anchor[] = []
+  const current = new Map<string, Anchor>()
+  for (const e of log) {
+    if (typeof e.task !== 'string') continue
+    const key = `${e.session}\u0000${e.task}`
+    if (e.loop === 'main' && typeof e.anchor === 'string' && e.route !== undefined) {
+      const a: Anchor = { e, model: e.anchor, overrides: false, escalations: false, followupFailures: false, mismatches: false }
+      anchors.push(a)
+      current.set(key, a)
+      continue
+    }
+    const a = current.get(key)
+    if (a === undefined) continue
+    if (e.action === 'overridden') a.overrides = true
+    else if (e.action === 'followup-failure') a.followupFailures = true
+    else if (e.action === 'reconcile-mismatch' && e.loop === 'main') a.mismatches = true
+    else if (isEscalation(e)) a.escalations = true
+  }
+  // the cost of each session's use of a model, and how many anchors share it
+  const share = new Map<string, number>()
+  for (const a of anchors) share.set(`${a.e.session}\u0000${a.model}`, (share.get(`${a.e.session}\u0000${a.model}`) ?? 0) + 1)
+  const costOf = new Map<string, number>()
+  for (const r of records) {
+    const c = stepCost(usageFor({ input: count(r.input), output: count(r.output), cacheRead: count(r.cacheRead), cacheWrite: count(r.cacheWrite) }), r.model, prices, uplift)
+    if (c !== undefined) costOf.set(`${r.session}\u0000${r.model}`, c)
+  }
+  const rows = new Map<string, OutcomeRow & { ms: number[]; costs: number[] }>()
+  for (const a of anchors) {
+    const cell = cellName(a.e.route as NonNullable<RouteLogEntry['route']>, a.e.difficulty)
+    const key = `${cell}\u0000${a.model}`
+    const row = rows.get(key) ?? { route: a.e.route as string, difficulty: a.e.difficulty, model: a.model, routed: 0, overrides: 0, escalations: 0, followupFailures: 0, mismatches: 0, ms: [], costs: [] }
+    row.routed++
+    if (a.overrides) row.overrides++
+    if (a.escalations) row.escalations++
+    if (a.followupFailures) row.followupFailures++
+    if (a.mismatches) row.mismatches++
+    if (typeof a.e.ms === 'number' && Number.isFinite(a.e.ms)) row.ms.push(a.e.ms)
+    const sk = `${a.e.session}\u0000${a.model}`
+    const cost = costOf.get(sk)
+    if (cost !== undefined) row.costs.push(cost / (share.get(sk) ?? 1))
+    rows.set(key, row)
+  }
+  return [...rows.values()]
+    .map(({ ms, costs, ...row }) => {
+      const medianMs = median(ms)
+      const medianCost = median(costs)
+      return { ...row, ...(medianMs !== undefined ? { medianMs } : {}), ...(medianCost !== undefined ? { medianCost } : {}) }
+    })
+    .sort((a, b) => b.routed - a.routed || cellName(a.route as never, a.difficulty as never).localeCompare(cellName(b.route as never, b.difficulty as never)) || a.model.localeCompare(b.model))
+}
+
+/** `  coding/high → opus 5.5  3 routed · override 0% · escalation 33% · follow-up failure 0% · mismatch 0`, plus the medians when known. */
+function outcomeLine(row: OutcomeRow, cellW: number): string {
+  const rate = (k: number) => pctOf(k, row.routed)
+  return [
+    `  ${`${cellName(row.route as never, row.difficulty as never)} → ${shortModel(row.model)}`.padEnd(cellW)}`,
+    [
+      `${row.routed} routed`,
+      `override ${rate(row.overrides)}`,
+      `escalation ${rate(row.escalations)}`,
+      `follow-up failure ${rate(row.followupFailures)}`,
+      `mismatch ${row.mismatches}`,
+      ...(row.medianMs !== undefined ? [`classifier p50 ${Math.round(row.medianMs)}ms`] : []),
+      ...(row.medianCost !== undefined ? [`≈ ${fmtMoney(row.medianCost)}/task`] : []),
+    ].join(' · '),
+  ].join('  ')
+}
+
+/** The two outcome sections: from the log for the chosen sessions, then the long-run counts; none when both are empty. */
+function outcomeSections(rows: readonly OutcomeRow[], totals: readonly OutcomeRecord[]): string[] {
+  const all: OutcomeRow[] = [...totals]
+    .filter(r => count(r.routed) > 0)
+    .map(r => ({ route: r.route, difficulty: r.difficulty, model: r.model, routed: count(r.routed), overrides: count(r.overrides), escalations: count(r.escalations), followupFailures: count(r.followupFailures), mismatches: count(r.mismatches) }))
+    .sort((a, b) => b.routed - a.routed || a.model.localeCompare(b.model))
+  const width = Math.max(0, ...[...rows, ...all].map(r => `${cellName(r.route as never, r.difficulty as never)} → ${shortModel(r.model)}`.length))
+  const out: string[] = []
+  if (rows.length > 0) {
+    out.push('outcomes per routed cell and model (these sessions; a route is a commit or a switch, each outcome counted once per route in its task):')
+    for (const r of rows) out.push(outcomeLine(r, width))
+    if (rows.some(r => r.medianCost !== undefined)) out.push('  (≈ cost per task: the session\'s cost on that model split across its routes there; an estimate)')
+  }
+  if (all.length > 0) {
+    out.push('outcomes all-time (router.outcomes, kept when the log rotates):')
+    for (const r of all) out.push(outcomeLine(r, width))
+  }
+  return out
+}
+
 /**
  * The report text (pure): `records` and `log` as stored, the last `n` sessions,
  * priced with the HUD's table and uplift; the baseline prices the same tokens at
- * `baselineModel`. `now` dates the price table's age; without it only its date shows.
+ * `baselineModel`. `outcomes` (the long-run counts) adds its section when not empty.
+ * `now` dates the price table's age; without it only its date shows.
  */
-export function formatReport(records: readonly UsageRecord[], log: readonly RouteLogEntry[], n: number, options: Record<string, unknown> | undefined, baselineModel: string, now?: number): string {
+export function formatReport(
+  records: readonly UsageRecord[],
+  log: readonly RouteLogEntry[],
+  n: number,
+  options: Record<string, unknown> | undefined,
+  baselineModel: string,
+  outcomes: readonly OutcomeRecord[] = [],
+  now?: number,
+): string {
   const sessions = sessionsByRecency(records).slice(0, n)
   if (sessions.length === 0) return 'router report: no usage recorded yet.'
   const chosen = new Set(sessions)
@@ -208,6 +345,7 @@ export function formatReport(records: readonly UsageRecord[], log: readonly Rout
 
   const counts = COUNTED.map(([label, actions]) => `${entries.filter(e => actions.includes(e.action)).length} ${label}`)
   out.push(`decisions: ${counts.join(' · ')}${entries.length === 0 ? ' (none in the decision log for these sessions)' : ''}`)
+  out.push(...outcomeSections(outcomeRows(entries, recs, prices, uplift), outcomes))
   return out.join('\n')
 }
 
@@ -220,13 +358,14 @@ export async function reportCommand($: EngineInterface, arg: string | undefined,
   const n = parseSessions(arg)
   if (n === undefined) return REPORT_USAGE
   try {
+    const outcomes = await readOutcomes($).catch(() => [])
     let now: number | undefined
     try {
       now = await $.clock.now()
     } catch {
       // no clock: the report shows the price table's date without its age
     }
-    return formatReport(await readUsage($), await readLog($), n, options, baselineModel, now)
+    return formatReport(await readUsage($), await readLog($), n, options, baselineModel, outcomes, now)
   } catch {
     return 'router report: the usage could not be read.'
   }
@@ -240,9 +379,18 @@ export function defaultExportPath(at: number): string {
   return `nexus-route-${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}.jsonl`
 }
 
-/** The JSONL text (pure): one `decision` line per log entry, one `usage` line per record; '' when both are empty. */
-export function exportLines(log: readonly RouteLogEntry[], records: readonly UsageRecord[]): string {
-  const lines = [...log.map(e => JSON.stringify({ type: 'decision', ...e })), ...records.map(r => JSON.stringify({ type: 'usage', ...r }))]
+/**
+ * The JSONL text (pure): one `decision` line per log entry (every field it
+ * holds: `ms`, `task`, `anchor` and the outcome actions included), one
+ * `usage` line per record, one `outcome` line per cell and model count; ''
+ * when all are empty.
+ */
+export function exportLines(log: readonly RouteLogEntry[], records: readonly UsageRecord[], outcomes: readonly OutcomeRecord[] = []): string {
+  const lines = [
+    ...log.map(e => JSON.stringify({ type: 'decision', ...e })),
+    ...records.map(r => JSON.stringify({ type: 'usage', ...r })),
+    ...outcomes.map(o => JSON.stringify({ type: 'outcome', ...o })),
+  ]
   return lines.length === 0 ? '' : `${lines.join('\n')}\n`
 }
 
@@ -255,6 +403,7 @@ export async function exportCommand($: EngineInterface, path: string | undefined
     const target = given !== undefined && given !== '' ? given : defaultExportPath(await $.clock.now())
     const log = await readLog($)
     const records = await readUsage($)
+    const outcomes = await readOutcomes($).catch(() => [])
     // A relative path is under the session's working directory: written there in full, so the message names the file written.
     let full = target
     if (!isAbsolute(target)) {
@@ -262,12 +411,13 @@ export async function exportCommand($: EngineInterface, path: string | undefined
       if (typeof cwd === 'string' && cwd !== '') full = `${cwd.replace(/[\\/]+$/, '')}/${target.replace(/^\.[\\/]/, '')}`
     }
     try {
-      await $.fs.write(full, exportLines(log, records))
+      await $.fs.write(full, exportLines(log, records, outcomes))
     } catch (err) {
       const msg = err instanceof Error ? (err.message.split('\n')[0] ?? '').replace(/^.*?\$\.fs\.write:\s*/, '') : ''
       return `router: export failed, ${full} could not be written${msg ? `: ${msg}` : ''}.`
     }
-    return `router: exported ${plural(log.length, 'decision')} and ${plural(records.length, 'usage record')} to ${full}.`
+    const cells = outcomes.length > 0 ? `, ${plural(outcomes.length, 'outcome count')}` : ''
+    return `router: exported ${plural(log.length, 'decision')}${cells} and ${plural(records.length, 'usage record')} to ${full}.`
   } catch {
     return 'router: export failed, the log could not be read.'
   }

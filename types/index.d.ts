@@ -108,6 +108,19 @@ export type RouterDecision = {
  *   `nexus:frontier` subagent spawned on the frontier model.
  * - `consulted`: the `consult` tool asked the frontier model (`to`).
  * - `rerouted`: a `task` commitment was dropped (`reason`: clear, compact, resume, idle).
+ * - `overridden`: the session's own model (Claude Code's `/model`) changed to
+ *   one the router was not routing the main loop to (`from` the session model
+ *   before, `actual` the new one, `expected` the routed one). The router never
+ *   changes the session's model itself (it rewrites each request), so any such
+ *   change came from outside it.
+ * - `followup-failure`: within `FOLLOWUP_WINDOW` main-loop prompts after a
+ *   routed decision (an `anchor`), a prompt was classified with a `failure`
+ *   label other than `none` (`reason`: the label; `after`: which prompt);
+ *   `route`, `difficulty` and `to` are the anchor's.
+ * - `reconcile-mismatch`: the model a routed request was answered by (or,
+ *   without usage, sent with) is not the one the router applied (`expected`,
+ *   `actual`; `reason` `answered`, `sent` or `agent.spawn`; `step` the
+ *   request's index in its turn). Informational: nothing is changed.
  * - `breaker-tripped`: a classifier step's circuit breaker opened (`backend`;
  *   `reason`: the failure kind, e.g. `timeout`, `auth`); the chain skips it
  *   until the open window ends. `breaker-closed`: a call to it answered again.
@@ -127,6 +140,9 @@ export type RouteLogAction =
   | 'escalated'
   | 'consulted'
   | 'rerouted'
+  | 'overridden'
+  | 'followup-failure'
+  | 'reconcile-mismatch'
   | 'breaker-tripped'
   | 'breaker-closed'
 
@@ -157,8 +173,56 @@ export type RouteLogEntry = {
   labels?: RouteLabels
   /** `task` mode: this decision committed the session's model. */
   committed?: boolean
+  /** Milliseconds spent in the classifier chain for this decision (a classified or failed one; the consent dialog's wait included). */
+  ms?: number
+  /**
+   * The task this entry belongs to: one id for every entry from the first
+   * decision after a cache loss (a /clear, a resume, a compaction, an idle
+   * gap; see `rerouted`) to the next one, subagents and consults included.
+   * Unique with `session`. Absent from entries made before 1.2.0.
+   */
+  task?: string
+  /**
+   * This main-loop decision routed the task (a commit or a switch): the model
+   * the task runs on after it (`to` when it switched, the kept model when a
+   * commit kept it). The outcomes after it in the same task count against its
+   * cell and this model.
+   */
+  anchor?: string
+  /** `reconcile-mismatch`: the model the router applied; `overridden`: the model it was routing the main loop to. */
+  expected?: string
+  /** `reconcile-mismatch`: the model that answered (or was sent); `overridden`: the session's new model. */
+  actual?: string
+  /** `reconcile-mismatch`: the request's index in its turn. */
+  step?: number
+  /** `followup-failure`: the prompt's position after the anchor (1 = the next prompt). */
+  after?: number
   /** The classifier steps an open circuit breaker passed over for this decision. */
   skipped?: ('jev' | 'haiku' | 'local')[]
+}
+
+
+/**
+ * Long-run outcome counts per routed cell and model (`router.outcomes` in the
+ * plugin's `$.store`), kept when the detailed log rotates. Counts only: each
+ * outcome counts at most once per anchor (a routed decision).
+ */
+export type OutcomeRecord = {
+  route: RouteLabel
+  difficulty: RouteDifficulty
+  model: string
+  /** anchors: routed decisions (a commit or a switch) in this cell to this model */
+  routed: number
+  /** anchors followed, in their task, by an `overridden` */
+  overrides: number
+  /** anchors followed, in their task, by an escalation (`escalated` or `consulted`) */
+  escalations: number
+  /** anchors followed by a `followup-failure` */
+  followupFailures: number
+  /** anchors followed by a `reconcile-mismatch` on the main loop */
+  mismatches: number
+  /** epoch ms of the last update */
+  at: number
 }
 
 /** Why a classifier step failed (backends.ts); `error` is a request the engine refused to send. */

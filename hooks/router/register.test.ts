@@ -6,8 +6,9 @@ import { createRouter, decideSwitch, delegationHint, escalateConfigOf, escalatio
 import type { SwitchInput } from './register'
 import { readConfig, windowFor } from './classify'
 import { withoutReminder } from '../orchestrator/register'
-import { LOG_KEY, appended, formatAt, formatEntry, formatLog, parseCount, shortModel } from './log'
-import type { RouteLogEntry } from '../../types'
+import { LOG_CAP, LOG_KEY, appended, formatAt, formatEntry, formatLog, parseCount, shortModel } from './log'
+import type { OutcomeRecord, RouteLogEntry } from '../../types'
+import { OUTCOMES_KEY } from './outcomes'
 
 // Databricks-profile models.
 const DB_OPUS = 'system.ai.claude-opus-5-5[1m]'
@@ -72,6 +73,10 @@ type Bottom = {
   session?: { messages?: unknown[]; tokens?: number; model?: string; id?: string }
   // The plugin's `$.store` (mock.store) with these entries; absent, the store rejects.
   store?: Record<string, unknown>
+  // The model a step's answer names (`usage.model`, when the step reports usage); absent, the one it was sent with.
+  answeredBy?: (sent: string) => string
+  // The model a spawned subagent starts on; absent, the one the spawn asked for.
+  spawnAs?: (asked: string | undefined) => string
 }
 
 // The world beneath the plugin: a clock, HTTP, the token CLI, the session's
@@ -157,14 +162,18 @@ function world(on: On, bottom: Bottom) {
   on('session.end', async (_$, e) => ({ sessionId: e.sessionId }))
   on('turn.step', async function* (_$, e) {
     sent.push({ model: e.model, effort: e.effort })
-    const u = usage.context === null ? null : { input_tokens: 1_000, output_tokens: 50, cache_read_input_tokens: usage.context - 1_000, cache_creation_input_tokens: 0, model: e.model }
+    const u =
+      usage.context === null
+        ? null
+        : { input_tokens: 1_000, output_tokens: 50, cache_read_input_tokens: usage.context - 1_000, cache_creation_input_tokens: 0, model: bottom.answeredBy?.(e.model) ?? e.model }
     return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn' as const, usage: u }
   })
   let agents = 0
   const spawned: string[] = []
   on('agent.spawn', async (_$, e) => {
-    spawned.push(e.model ?? SESSION_MODEL)
-    return { model: e.model ?? SESSION_MODEL, agentId: `agent${++agents}` }
+    const model = bottom.spawnAs?.(e.model) ?? e.model ?? SESSION_MODEL
+    spawned.push(model)
+    return { model, agentId: `agent${++agents}` }
   })
   return { clock, sent, urls, requests, completions, asks, argvs, statuses, spawned, sets, prompts, usage, stored, registered, tokenRuns: () => tokenRuns }
 }
@@ -1612,12 +1621,14 @@ describe('router: the decision log', () => {
     await turn($, 'ok', 't4')
     await spawn($, 'look something up')
     const log = logOf(w)
-    const cell = (route: string, difficulty: string, confidence: number) => ({ route, difficulty, confidence, backend: 'haiku' })
-    const base = { at: 1_000, session: 'sess-1', loop: 'main' }
+    // The mock clock stands still: every classification took 0 ms.
+    const cell = (route: string, difficulty: string, confidence: number) => ({ route, difficulty, confidence, backend: 'haiku', ms: 0 })
+    // adaptive: no cache loss in between, so one task holds them all, the subagent's spawn included.
+    const base = { at: 1_000, session: 'sess-1', loop: 'main', task: 'rs-1' }
     expect(log).toEqual([
-      { ...base, action: 'switched', ...cell('coding', 'high', 0.9), to: 'claude-opus-5-5', ctx: 0 },
+      { ...base, action: 'switched', ...cell('coding', 'high', 0.9), to: 'claude-opus-5-5', ctx: 0, anchor: 'claude-opus-5-5' },
       // t1 answered without usage and the mock transcript is empty: t2 goes on the estimate (1 token).
-      { ...base, action: 'switched', ...cell('fast', 'low', 0.9), from: 'claude-opus-5-5', to: 'claude-haiku-5-5', ctx: 1 },
+      { ...base, action: 'switched', ...cell('fast', 'low', 0.9), from: 'claude-opus-5-5', to: 'claude-haiku-5-5', ctx: 1, anchor: 'claude-haiku-5-5' },
       { ...base, action: 'low-confidence', ...cell('fast', 'low', 0.6), from: 'claude-haiku-5-5', to: 'claude-haiku-5-5', ctx: 150_000, reason: 'confidence' },
       { ...base, action: 'continuation', from: 'claude-haiku-5-5', ctx: 150_000 },
       { ...base, loop: 'agent1', action: 'switched', ...cell('fast', 'low', 0.6), from: SESSION_MODEL, to: 'claude-haiku-5-5' },
@@ -1665,22 +1676,28 @@ describe('router: the decision log', () => {
     expect(logOf(w).at(-1)).toMatchObject({ route: 'reasoning', difficulty: 'high', to: 'claude-opus-5-5', from: 'claude-opus-5-5' })
   })
 
-  test('the log keeps the newest 200 entries', async ($, on) => {
-    const old = Array.from({ length: 200 }, (_, i) => entry({ at: i, session: 'old' }))
+  test('the log keeps the newest LOG_CAP (1000) entries', async ($, on) => {
+    expect(LOG_CAP).toBe(1000)
+    const old = Array.from({ length: LOG_CAP }, (_, i) => entry({ at: i, session: 'old' }))
     const w = world(on, { complete: () => says('fast/low'), store: { [LOG_KEY]: old } })
     await turn($, "what's 2+2", 't1')
     const log = logOf(w)
-    expect(log.length).toBe(200)
+    expect(log.length).toBe(LOG_CAP)
     expect(log[0]?.at).toBe(1)
     expect(log.at(-1)).toMatchObject({ action: 'switched', route: 'fast', at: 1_000 })
   })
 
   test('appended: cut to the cap, the newest last; an unreadable store reads as empty', () => {
-    const many = Array.from({ length: 250 }, (_, i) => entry({ at: i }))
-    const out = appended(many, entry({ at: 999 }))
-    expect(out.length).toBe(200)
+    const many = Array.from({ length: LOG_CAP + 50 }, (_, i) => entry({ at: i }))
+    const out = appended(many, entry({ at: 99_999 }))
+    expect(out.length).toBe(LOG_CAP)
     expect(out[0]?.at).toBe(51)
-    expect(out.at(-1)?.at).toBe(999)
+    expect(out.at(-1)?.at).toBe(99_999)
+    // a full log of realistic entries stays far below the store's 4 MiB in all
+    const full = Array.from({ length: LOG_CAP }, (_, i) =>
+      entry({ at: 1_766_000_000_000 + i, session: '0b6f3c1e-1d2a-4a7e-9c7e-3f1b2a4c5d6e', action: 'switched', route: 'coding', difficulty: 'high', confidence: 0.91, backend: 'jev', from: DB_SONNET, to: DB_OPUS, ctx: 123_456, ms: 812, task: 'mjc0k2a8-1a', anchor: DB_OPUS, committed: true, labels: { specified: 'clear', specifiedConfidence: 0.93, scope: 'multi_file', evidence: 'traceback', failure: 'crash', localization: 'likely_local', language: 'typescript', project: 'tooling' } }),
+    )
+    expect(JSON.stringify(full).length).toBeLessThan(1024 * 1024)
     expect(appended('garbage', entry({}))).toHaveLength(1)
     expect(appended([{ nope: 1 }, entry({ at: 2 })], entry({ at: 3 })).map(e => e.at)).toEqual([2, 3])
   })
@@ -1742,7 +1759,7 @@ describe('router: the decision log', () => {
       `${formatAt(at)} main  coding/high 0.90 local  kept (same-model) opus 5.5`,
     )
     expect(formatEntry(entry({ at, action: 'pinned', route: 'fast', difficulty: 'low', to: 'claude-haiku-5-5' }))).toBe(`${formatAt(at)} main  fast/low  pinned → haiku 5.5`)
-    expect([parseCount(undefined), parseCount('5'), parseCount('0'), parseCount('999'), parseCount('x')]).toEqual([20, 5, 1, 200, undefined])
+    expect([parseCount(undefined), parseCount('5'), parseCount('0'), parseCount('999'), parseCount('5000'), parseCount('x')]).toEqual([20, 5, 1, 999, LOG_CAP, undefined])
     expect([shortModel('system.ai.claude-sonnet-5-5[1m]'), shortModel('qwen3.6:35b-a3b')]).toEqual(['sonnet 5.5', 'qwen3.6:35b-a3b'])
     expect(formatLog([], 20, false)).toBe('router log: empty · decisionLog is off, nothing new is recorded.')
     expect(formatAt(Date.UTC(2026, 0, 2, 3, 4))).toMatch(/^\d\d-\d\d \d\d:\d\d$/)
@@ -2593,7 +2610,7 @@ describe('router: the nexus:frontier subagent', () => {
     expect(w.completions.length).toBe(0)
     expect(lastShown(w)).toMatchObject({ loop: 'agent1', route: 'reasoning', difficulty: 'high', model: 'claude-opus-5-5', effort: 'high', confidence: 1 })
     expect(taskLog(w)).toEqual([
-      { at: 1_000, session: '', loop: 'agent1', action: 'escalated', route: 'reasoning', difficulty: 'high', from: 'claude-sonnet-5-5', to: 'claude-opus-5-5', reason: 'frontier' },
+      { at: 1_000, session: '', loop: 'agent1', action: 'escalated', task: 'rs-1', route: 'reasoning', difficulty: 'high', from: 'claude-sonnet-5-5', to: 'claude-opus-5-5', reason: 'frontier' },
     ])
     // Its turns (the first and a later one with text) stay on the frontier model, unclassified.
     await $.turn.start({ text: 'the brief', turnId: 'f1', agentId: 'agent1' })
@@ -2612,6 +2629,270 @@ describe('router: the nexus:frontier subagent', () => {
     expect((await frontier($)).model).toBe(DB_OPUS)
     expect((await spawn($, 'look something up')).model).toBe(DB_HAIKU)
     expect(w.completions.length).toBe(1)
+  })
+})
+
+// ---------------------------------------------------------------- outcomes (1.2.0)
+
+const outcomesOf = (w: ReturnType<typeof world>) => (w.stored.filter(x => x.key === OUTCOMES_KEY).at(-1)?.value as OutcomeRecord[] | undefined) ?? []
+// A main-loop turn whose request the engine names `model` (the session's model as `/model` set it), not SESSION_MODEL.
+async function turnOn($: Engine, text: string, turnId: string, model: string, messageCount = 3) {
+  await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+  await $.turn.start({ text, turnId })
+  await drain($.turn.step({ turnId, index: 0, model, effort: 'medium', messageCount }))
+}
+const routeLog = async ($: Engine) => ((await $.command.run(command('log'))) as { text: string }).text
+// The log and the counts once the writes nothing waits on (an override, a mismatch, a follow-up, a count) landed: /route log waits for them.
+const logNow = async ($: Engine, w: ReturnType<typeof world>) => (await routeLog($), logOf(w))
+const outcomesNow = async ($: Engine, w: ReturnType<typeof world>) => (await routeLog($), outcomesOf(w))
+const CRASH = { specified: 'clear', specifiedConfidence: 0.9, failure: 'crash' }
+const CLEAN = { specified: 'clear', specifiedConfidence: 0.9, failure: 'none' }
+
+describe('router: classifier time and the task id', () => {
+  test('ms: the time the chain took, on a decision and on a failed classification', { options: { routeMainLoop: 'adaptive' } }, async ($, on) => {
+    let n = 0
+    const w = world(on, {
+      complete: async () => {
+        n++
+        await w.clock.advance(n === 1 ? 250 : 40)
+        if (n === 2) return { isAnswered: false, reason: 'api-error', status: 500, error: 'server_error', usage: USAGE } as ModelCompleteResult
+        return says('coding/high')
+      },
+      store: {},
+      ask: () => 'Stay on the current model',
+    })
+    await turn($, 'Implement the feature', 't1')
+    await turn($, 'and now?', 't2')
+    await spawn($, 'look something up')
+    const log = (await logNow($, w))
+    expect(log.map(e => [e.loop, e.action, e.ms])).toEqual([
+      ['main', 'switched', 250],
+      ['main', 'classifier-failed', 40],
+      ['agent1', 'switched', 40],
+    ])
+    // a decision not classified carries none
+    await $.command.run(command('pin fast low'))
+    await turn($, 'pinned now', 't3')
+    expect((await logNow($, w)).at(-1)).toMatchObject({ action: 'pinned' })
+    expect((await logNow($, w)).at(-1)?.ms).toBeUndefined()
+  })
+
+  test('task: one id from the first decision to the cache loss, the rerouted entry its last; the next decision starts another', async ($, on) => {
+    const w = world(on, { ...replies(labelled('coding/medium', VAGUE), labelled('coding/medium'), labelled('fast/low', undefined, 0.65), labelled('coding/high')), store: {} })
+    await turn($, 'make it better', 't1')
+    await turn($, 'Implement the retry policy', 't2')
+    await turn($, 'list the files', 't3')
+    await spawn($, 'look something up')
+    await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+    await turn($, 'Implement the cache', 't4')
+    const log = (await logNow($, w))
+    expect(log.map(e => [e.loop, e.action, e.task, e.anchor ?? null])).toEqual([
+      // the vague prompt leads into the task it is part of
+      ['main', 'vague', 'rs-1', null],
+      ['main', 'switched', 'rs-1', 'claude-sonnet-5-5'],
+      ['main', 'low-confidence', 'rs-1', null],
+      ['agent1', 'switched', 'rs-1', null],
+      ['main', 'rerouted', 'rs-1', null],
+      ['main', 'switched', 'rs-2', 'claude-opus-5-5'],
+    ])
+  })
+
+  test('a commit that keeps the model is an anchor on the kept model; a same-model keep is not', async ($, on) => {
+    const w = world(on, { ...replies(labelled('fast/low', undefined, 0.65), labelled('fast/low', undefined, 0.65)), session: { model: SESSION_MODEL }, store: {} })
+    await turn($, 'list the files in src', 't1')
+    await turn($, 'list the tests too', 't2')
+    expect((await logNow($, w))[0]).toMatchObject({ action: 'low-confidence', committed: true, to: 'claude-haiku-5-5', anchor: SESSION_MODEL })
+    expect((await logNow($, w))[1]?.anchor).toBeUndefined()
+    expect(await outcomesNow($, w)).toEqual([{ route: 'fast', difficulty: 'low', model: SESSION_MODEL, routed: 1, overrides: 0, escalations: 0, followupFailures: 0, mismatches: 0, at: 1_000 }])
+  })
+})
+
+describe('router: outcomes after a routed decision', () => {
+  test('an escalation directive after the route carries its task and counts once against the anchor', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium'), labelled('reasoning/high'), labelled('reasoning/high')), store: {} })
+    w.usage.context = 150_000
+    await turn($, 'Review this diff', 't1')
+    await turn($, 'Now design the sharding scheme', 't2')
+    await turn($, 'And the rebalancing', 't3')
+    expect((await logNow($, w)).map(e => [e.action, e.task])).toEqual([
+      ['switched', 'rs-1'],
+      ['escalated', 'rs-1'],
+      ['escalated', 'rs-1'],
+    ])
+    expect(await outcomesNow($, w)).toEqual([{ route: 'general', difficulty: 'medium', model: 'claude-sonnet-5-5', routed: 1, overrides: 0, escalations: 1, followupFailures: 0, mismatches: 0, at: 1_000 }])
+  })
+
+  test('a consult after the route carries the task; answered consults count one escalation', async ($, on) => {
+    const advice: ModelCompleteResult = { isAnswered: true, text: 'Use the tokenizer.', usage: USAGE }
+    const w = world(on, { complete: e => (e.model === 'haiku' ? labelled('coding/medium') : advice), store: {} })
+    await turn($, 'Implement the retry policy', 't1')
+    const ask = (id: string) => $.tool.call({ tool: 'mcp__nexus__consult', tool_use_id: id, goal: 'SECRET-GOAL', tried: 'SECRET-TRIED', question: 'SECRET-Q?' } as never)
+    await ask('toolu_c1')
+    await ask('toolu_c2')
+    const log = (await logNow($, w))
+    expect(log.map(e => [e.action, e.task])).toEqual([
+      ['switched', 'rs-1'],
+      ['consulted', 'rs-1'],
+      ['consulted', 'rs-1'],
+    ])
+    expect((await outcomesNow($, w)).find(o => o.model === 'claude-sonnet-5-5')).toMatchObject({ routed: 1, escalations: 1 })
+    expect(JSON.stringify([log, await outcomesNow($, w)])).not.toContain('SECRET')
+  })
+
+  test('a frontier subagent after the route counts as an escalation, in the same task', async ($, on) => {
+    const w = world(on, { ...replies(labelled('general/medium')), store: {} })
+    await turn($, 'Review this diff', 't1')
+    await $.agent.spawn({ prompt: 'hard part', description: 'hard', subagentType: 'nexus:frontier', tool_use_id: 'toolu_f', provider: { plugin: 'nexus', tier: 'plugin' }, parentModel: 'claude-sonnet-5-5', background: false, fork: false } as never)
+    expect((await logNow($, w)).map(e => [e.loop, e.action, e.task])).toEqual([
+      ['main', 'switched', 'rs-1'],
+      ['agent1', 'escalated', 'rs-1'],
+    ])
+    expect((await outcomesNow($, w))[0]).toMatchObject({ model: 'claude-sonnet-5-5', routed: 1, escalations: 1 })
+  })
+
+  test('follow-up failure: a prompt classified failure within 3 prompts of the route is logged once against it', async ($, on) => {
+    const w = world(on, {
+      // the anchor's own prompt reports a crash: a task that starts from a bug report is not a failure of its route
+      ...replies(labelled('coding/medium', CRASH), labelled('coding/medium', CLEAN), labelled('coding/medium', CRASH), labelled('coding/medium', CRASH)),
+      store: {},
+    })
+    await turn($, 'TypeError in the parser, fix it', 't1')
+    await turn($, 'now add a test', 't2')
+    await turn($, 'it still crashes with the same TypeError', 't3')
+    await turn($, 'still crashing', 't4')
+    const log = (await logNow($, w))
+    expect(log.map(e => e.action)).toEqual(['switched', 'kept', 'followup-failure', 'kept', 'kept'])
+    expect(log[2]).toEqual({ at: 1_000, session: '', loop: 'main', action: 'followup-failure', task: 'rs-1', route: 'coding', difficulty: 'medium', to: 'claude-sonnet-5-5', reason: 'crash', after: 2 })
+    expect((await outcomesNow($, w))[0]).toMatchObject({ route: 'coding', difficulty: 'medium', model: 'claude-sonnet-5-5', routed: 1, followupFailures: 1 })
+    expect(JSON.stringify(log)).not.toContain('TypeError')
+  })
+
+  test('follow-up failure: past the window, or in another task, nothing is logged; continuations count toward the window', async ($, on) => {
+    const w = world(on, { ...replies(labelled('coding/medium', CLEAN), labelled('coding/medium', CLEAN), labelled('coding/medium', CRASH)), store: {} })
+    await turn($, 'Implement the parser', 't1')
+    await turn($, 'ok', 't2')
+    await turn($, 'add the docs', 't3')
+    await turn($, 'yes do it', 't4')
+    // the fourth prompt after the anchor
+    await turn($, 'it crashes now', 't5')
+    expect((await logNow($, w)).some(e => e.action === 'followup-failure')).toBe(false)
+    expect((await outcomesNow($, w))[0]).toMatchObject({ routed: 1, followupFailures: 0 })
+  })
+})
+
+describe('router: manual override of the session model', () => {
+  test('/model to another model than the routed one is logged overridden, once, in the task; routing goes on', async ($, on) => {
+    const session = { model: SESSION_MODEL, id: 'sess-o' }
+    const w = world(on, { ...replies(labelled('coding/high')), session, store: {} })
+    await turnOn($, 'Implement the secret parser', 't1', SESSION_MODEL, 1)
+    expect(w.sent.at(-1)?.model).toBe('claude-opus-5-5')
+    // the person runs /model sonnet: the engine now names it on every main-loop request
+    session.model = 'claude-sonnet-5-5'
+    await turnOn($, 'ok', 't2', 'claude-sonnet-5-5')
+    await turnOn($, 'yes', 't3', 'claude-sonnet-5-5')
+    // routing is unchanged: the router's commitment still applies
+    expect(w.sent.at(-1)?.model).toBe('claude-opus-5-5')
+    const overridden = (await logNow($, w)).filter(e => e.action === 'overridden')
+    expect(overridden).toEqual([
+      { at: 1_000, session: 'sess-o', loop: 'main', action: 'overridden', task: 'rs-1', from: SESSION_MODEL, expected: 'claude-opus-5-5', actual: 'claude-sonnet-5-5', reason: 'session-model' },
+    ])
+    expect((await outcomesNow($, w))[0]).toMatchObject({ route: 'coding', difficulty: 'high', model: 'claude-opus-5-5', routed: 1, overrides: 1 })
+    expect(await routeLog($)).toContain('overridden (session-model) session-model  expected opus 5.5 got sonnet 5.5')
+    expect(JSON.stringify((await logNow($, w)))).not.toContain('secret parser')
+  })
+
+  test('a fallback for one step (the session model unchanged) and /model to the routed model are not overrides', async ($, on) => {
+    const session = { model: SESSION_MODEL, id: 'sess-f' }
+    const w = world(on, { ...replies(labelled('coding/high')), session, store: {} })
+    await turnOn($, 'Implement the parser', 't1', SESSION_MODEL, 1)
+    // the engine names a fallback for this step; /model still shows the session's model
+    await turnOn($, 'ok', 't2', 'claude-sonnet-5-5')
+    // the person picks the very model the router routes to (an alias of it)
+    session.model = 'opus'
+    await turnOn($, 'ok', 't3', 'opus')
+    expect((await logNow($, w)).some(e => e.action === 'overridden')).toBe(false)
+    expect((await outcomesNow($, w))[0]?.overrides).toBe(0)
+  })
+
+  test('nothing routed yet: a /model change is no override', async ($, on) => {
+    const session = { model: SESSION_MODEL, id: 'sess-n' }
+    const w = world(on, { session, store: {} })
+    await $.command.run(command('off'))
+    await turnOn($, 'Implement the parser', 't1', SESSION_MODEL, 1)
+    session.model = 'claude-sonnet-5-5'
+    await turnOn($, 'more', 't2', 'claude-sonnet-5-5')
+    expect((await logNow($, w)).some(e => e.action === 'overridden')).toBe(false)
+  })
+})
+
+describe('router: reconciliation of an applied decision', () => {
+  test('the answer names the routed model (or an alias or dated id of it): no mismatch', async ($, on) => {
+    const w = world(on, { ...replies(labelled('coding/high'), labelled('coding/high')), answeredBy: m => `${m}-20261101`, store: {} })
+    w.usage.context = 10_000
+    await turn($, 'Implement the parser', 't1')
+    await turn($, 'Implement the lexer', 't2')
+    expect((await logNow($, w)).some(e => e.action === 'reconcile-mismatch')).toBe(false)
+  })
+
+  test('the answer names another model: reconcile-mismatch with the expected and actual model; the request is unchanged', async ($, on) => {
+    const w = world(on, { ...replies(labelled('coding/high')), answeredBy: () => 'claude-sonnet-5-5', store: {} })
+    w.usage.context = 10_000
+    await turn($, 'Implement the secret parser', 't1')
+    expect(w.sent).toEqual([{ model: 'claude-opus-5-5', effort: 'high' }])
+    const mismatches = (await logNow($, w)).filter(e => e.action === 'reconcile-mismatch')
+    expect(mismatches).toEqual([{ at: 1_000, session: '', loop: 'main', action: 'reconcile-mismatch', task: 'rs-1', expected: 'claude-opus-5-5', actual: 'claude-sonnet-5-5', reason: 'answered', step: 0 }])
+    expect((await outcomesNow($, w))[0]).toMatchObject({ model: 'claude-opus-5-5', routed: 1, mismatches: 1 })
+    // one check per applied decision: the turn's next request is not checked again
+    await drain($.turn.step({ turnId: 't1', index: 1, model: SESSION_MODEL, effort: 'medium', messageCount: 3 }))
+    expect((await logNow($, w)).filter(e => e.action === 'reconcile-mismatch')).toHaveLength(1)
+    expect(await routeLog($)).toContain('reconcile-mismatch (answered)  expected opus 5.5 got sonnet 5.5')
+    expect(JSON.stringify((await logNow($, w)))).not.toContain('secret parser')
+  })
+
+  test('a subagent started on another model than its decision: reconcile-mismatch (agent.spawn)', async ($, on) => {
+    const w = world(on, { complete: () => says('fast/low'), spawnAs: () => 'claude-sonnet-5-5', store: {} })
+    await spawn($, 'look something up')
+    expect(w.spawned).toEqual(['claude-sonnet-5-5'])
+    expect((await logNow($, w)).map(e => [e.loop, e.action, e.expected ?? null, e.actual ?? null, e.reason ?? null])).toEqual([
+      ['agent1', 'reconcile-mismatch', 'claude-haiku-5-5', 'claude-sonnet-5-5', 'agent.spawn'],
+      ['agent1', 'switched', null, null, null],
+    ])
+  })
+
+  test('a subagent started on its decision: no mismatch, its first answered request checked too', async ($, on) => {
+    const w = world(on, { complete: () => says('fast/low'), answeredBy: () => 'claude-opus-5-5', store: {} })
+    w.usage.context = 5_000
+    const s = await spawn($, 'look something up')
+    expect((await logNow($, w)).some(e => e.action === 'reconcile-mismatch')).toBe(false)
+    await $.turn.start({ text: 'look something up', turnId: 'a1', agentId: s.agentId })
+    await drain($.turn.step({ turnId: 'a1', index: 0, model: SESSION_MODEL, effort: 'medium', messageCount: 1, agentId: s.agentId }))
+    expect((await logNow($, w)).filter(e => e.action === 'reconcile-mismatch')).toEqual([
+      expect.objectContaining({ loop: 'agent1', expected: 'claude-haiku-5-5', actual: 'claude-opus-5-5', reason: 'answered', step: 0 }),
+    ])
+  })
+})
+
+describe('router: no prompt text in any log or outcome field', () => {
+  test('every entry and count, the new ones included, holds labels, models and sizes only', async ($, on) => {
+    const session = { model: SESSION_MODEL, id: 'sess-p' }
+    const w = world(on, {
+      ...replies(labelled('coding/high', CRASH), labelled('coding/high', CRASH), labelled('fast/low', VAGUE)),
+      session,
+      answeredBy: () => 'claude-sonnet-5-5',
+      store: {},
+    })
+    w.usage.context = 10_000
+    const prompts = ['PROMPT-ALPHA parser crash', 'PROMPT-BETA still crashing', 'PROMPT-GAMMA tidy up', 'PROMPT-DELTA subagent brief']
+    await turnOn($, prompts[0] as string, 't1', SESSION_MODEL, 1)
+    session.model = 'claude-haiku-5-5'
+    await turnOn($, prompts[1] as string, 't2', 'claude-haiku-5-5')
+    await turnOn($, prompts[2] as string, 't3', 'claude-haiku-5-5')
+    await spawn($, prompts[3] as string)
+    await $.command.run(command('log export /tmp/x.jsonl'))
+    const actions = new Set((await logNow($, w)).map(e => e.action))
+    for (const a of ['overridden', 'followup-failure', 'reconcile-mismatch'] as const) expect(actions.has(a)).toBe(true)
+    const text = JSON.stringify(w.stored)
+    for (const p of prompts) expect(text).not.toContain(p.split(' ')[0] as string)
   })
 })
 

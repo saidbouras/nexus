@@ -26,6 +26,8 @@ export type Decision = {
   backend: StepName
   /** The classifier's task labels (only with `labels` on, and when it gave any). */
   labels?: RouteLabels
+  /** Milliseconds the classifier chain took for it (register.ts `classify` measures it); absent on a pin or a frontier decision. */
+  ms?: number
   /** The steps passed over because their breaker was open, in chain order; absent when none. */
   skipped?: StepName[]
 }
