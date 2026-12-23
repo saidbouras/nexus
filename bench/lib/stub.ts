@@ -60,6 +60,9 @@ export function stubIo(answerFor: AnswerFor, opts: { stepMs?: number; haiku?: bo
   const step = opts.stepMs ?? 1
   return {
     now: async () => (t += step),
+    sleep: async ms => {
+      t += ms
+    },
     timeout: p => p,
     env: async () => undefined,
     ask: async () => {

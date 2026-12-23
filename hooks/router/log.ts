@@ -89,19 +89,23 @@ export function labelsHint(labels: RouteLogEntry['labels']): string {
  * With 0.7.0's fields, the labels and a commitment follow the action:
  * `11-04 13:32 main  coding/high 0.90 jev  switched opus 5.5 → sonnet 5.5  [clear local snippet]  commit  ctx 12k`
  * (`vague`, `escalated`, `consulted` and `rerouted (idle)` read like any other action).
+ * A breaker entry names its step: `11-04 13:32 main  jev  breaker-tripped (timeout)`; a
+ * decision made past an open breaker adds `breaker-open: jev`.
  */
 export function formatEntry(e: RouteLogEntry): string {
   const loop = e.loop.length > 12 ? e.loop.slice(0, 12) : e.loop
+  // A breaker entry has a step and no route: the step alone.
   const route = e.route
     ? [cellName(e.route, e.difficulty), e.confidence !== undefined ? e.confidence.toFixed(2) : '', e.backend ?? ''].filter(Boolean).join(' ')
-    : ''
+    : (e.backend ?? '')
   const action = `${e.action}${e.reason ? ` (${e.reason})` : ''}`
   const from = e.from !== undefined ? shortModel(e.from) : undefined
   const to = e.to !== undefined ? shortModel(e.to) : undefined
   const models = from !== undefined && to !== undefined ? (from === to ? from : `${from} → ${to}`) : from !== undefined ? from : to !== undefined ? `→ ${to}` : ''
   const ctx = e.ctx !== undefined ? `ctx ${formatTokens(e.ctx)}` : ''
   const commit = e.committed === true ? 'commit' : ''
-  return [`${formatAt(e.at)} ${loop}`, route, [action, models].filter(Boolean).join(' '), labelsHint(e.labels), commit, ctx].filter(Boolean).join('  ')
+  const skipped = Array.isArray(e.skipped) && e.skipped.length > 0 ? `breaker-open: ${e.skipped.join(',')}` : ''
+  return [`${formatAt(e.at)} ${loop}`, route, [action, models].filter(Boolean).join(' '), labelsHint(e.labels), commit, skipped, ctx].filter(Boolean).join('  ')
 }
 
 /** `/route log [n]`: a header, then the newest `n` entries, newest first. */

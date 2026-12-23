@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, EventResult, Events, PluginOptions, Register, Timer } from 'claude-code'
 
-import type { BandMode, ChartGroup, ChartMetric, Loop, ModelUse, RouteMark, RouterDecision, Step, ToolRun } from '../../types'
+import type { BandMode, ChartGroup, ChartMetric, ClassifierBreaker, Loop, ModelUse, RouteMark, RouterDecision, Step, ToolRun } from '../../types'
+import { hudLabel } from '../router/breaker'
 import {
   activeLoop,
   agentTable,
@@ -55,6 +56,8 @@ const routes = atom({ plugin: 'nexus', key: 'routes' } as const, [] as RouteMark
 // default) until it decides or while it is not loaded; `routerEnabled` false after `/route off`.
 const routerLast = atom({ plugin: 'nexus', key: 'routerLast' } as const, null as RouterDecision | null)
 const routerEnabled = atom({ plugin: 'nexus', key: 'routerEnabled' } as const, true)
+// Written by the router when a classifier step's breaker opens or closes.
+const routerBreakers = atom({ plugin: 'nexus', key: 'routerBreakers' } as const, {} as Partial<Record<string, ClassifierBreaker>>)
 
 // The interval handle is not state: a hot reload cancels the old environment's
 // timers, and the next event starts a fresh one when something runs.
@@ -286,6 +289,22 @@ async function readRoutes($: EngineInterface): Promise<{ route: RouteMark | null
   }
 }
 
+/** `jev open · retry 3m`, one per step not closed, in chain order; none while the router is off. */
+async function readBreakers($: EngineInterface, now: number): Promise<string[]> {
+  try {
+    if ((await read($, routerEnabled)) === false) return []
+    const held = await read($, routerBreakers)
+    const out: string[] = []
+    for (const [step, b] of Object.entries(held ?? {})) {
+      const label = b ? hudLabel(step, b, now) : undefined
+      if (label !== undefined) out.push(label)
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
 /**
  * Everything a drawing reads, once per render. `viewing` is the agent whose
  * transcript is on screen (`props.view.agentId`): the route line and trail are
@@ -297,18 +316,20 @@ async function context($: EngineInterface, hasPrices: boolean, viewing?: string)
   const all = await readRoutes($)
   const own = viewing === undefined ? all.routes : all.routes.filter(m => m.loop === viewing)
   const r = viewing === undefined ? all : { route: own[own.length - 1] ?? null, routes: own }
+  const now = await $.clock.now()
   return {
     p: palette(await read($, isPalette16)),
     list: await read($, loops),
     steps: await read($, steps),
     models: await read($, models),
     frame: await read($, tick),
-    now: await $.clock.now(),
+    now,
     metric: metric === 'spend' && !hasPrices ? 'tokens' : metric,
     group: await read($, chartGroup),
     hasPrices,
     route: r.route,
     routes: r.routes,
+    breakers: await readBreakers($, now),
     setMetric: m => setMetric($, m),
     setGroup: g => setGroup($, g),
   }
@@ -429,7 +450,7 @@ export const register: Register = on => {
     if (separators) room -= tableRows - 1
     const showModels = nModels > 0 && room >= nModels + 2
     if (showModels) room -= nModels + 2
-    const showRoute = c.route !== null && room >= 1
+    const showRoute = (c.route !== null || (c.breakers?.length ?? 0) > 0) && room >= 1
     if (showRoute) room -= 1
     const showTicker = c.list.some(l => l.tools.length > 0) && room >= 2
 
@@ -484,7 +505,7 @@ export const register: Register = on => {
     const tree = treeRows(c.list)
     // The route (the only live view of the router) claims a row once the table
     // has its head and one row; the table's further rows come after it.
-    const showRoute = c.route !== null && room >= 3
+    const showRoute = (c.route !== null || (c.breakers?.length ?? 0) > 0) && room >= 3
     if (showRoute) room -= 1
     let tableRows = 0
     if (room >= 2) {

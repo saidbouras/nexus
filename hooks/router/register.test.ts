@@ -389,7 +389,8 @@ describe('router: the chain', () => {
 const FAILURES: { name: string; options: Record<string, string>; bottom: Bottom; summary: RegExp; advance?: number }[] = [
   { name: 'gateway 401 twice', options: DB, bottom: { fetch: () => fail(401) }, summary: /HTTP 401 unauthorized/ },
   { name: 'gateway 403', options: DB, bottom: { fetch: () => fail(403) }, summary: /HTTP 403 forbidden \(PERMISSION_DENIED\)/ },
-  { name: 'gateway 503', options: DB, bottom: { fetch: () => fail(503, 'oops <html>') }, summary: /HTTP 503 unavailable\)/ },
+  // A 503 is retried once, a second later (the clock moved by `advance`); the retry's failure is the one shown.
+  { name: 'gateway 503', options: DB, bottom: { fetch: () => fail(503, 'oops <html>') }, summary: /HTTP 503 unavailable\)/, advance: 1_000 },
   {
     name: 'network error',
     options: DB,
@@ -429,7 +430,9 @@ describe('router: failures open the consent dialog', () => {
       const local = f.options.chain === 'haiku,local'
       const fetch = local ? () => ok('{"models":[]}') : f.bottom.fetch
       const w = world(on, { ...f.bottom, fetch, complete: f.bottom.complete, ask: () => 'Stay on the current model' })
-      await turn($, 'anything')
+      const started = turn($, 'anything')
+      if (f.advance !== undefined) await w.clock.advance(f.advance)
+      await started
       expect(w.asks.length).toBe(1)
       expect((w.asks[0] as Asked).question).toMatch(f.summary)
       expect((w.asks[0] as Asked).question.endsWith('?')).toBe(true)
@@ -484,7 +487,8 @@ describe('router: failures open the consent dialog', () => {
 })
 
 describe('router: consent answers', () => {
-  const failingJev = { fetch: (url: string) => (url === TAGS ? ok('{"models":[]}') : url === OLLAMA ? ollama({ choice: 'reasoning', probabilities: { reasoning: 0.9, general: 0.1 }, difficulty: 'high', difficultyProbabilities: { high: 0.9, medium: 0.1 } }) : fail(503)) }
+  // A 500, not a 503: a 503 would be retried a second later (see the circuit breaker tests).
+  const failingJev = { fetch: (url: string) => (url === TAGS ? ok('{"models":[]}') : url === OLLAMA ? ollama({ choice: 'reasoning', probabilities: { reasoning: 0.9, general: 0.1 }, difficulty: 'high', difficultyProbabilities: { high: 0.9, medium: 0.1 } }) : fail(500)) }
   const okHaiku = { complete: () => says('fast/low') }
   const EVERY = { ...DB, routeMainLoop: 'every-turn' } as const
 
@@ -586,6 +590,282 @@ describe('router: consent answers', () => {
     const started = await both
     expect(w.asks.length).toBe(1)
     expect(started.map(s => s.model)).toEqual([DB_HAIKU, DB_HAIKU])
+  })
+})
+
+describe('router: the classifier circuit breaker', () => {
+  const EVERY_AUTO = { ...DB, routeMainLoop: 'every-turn', fallbackPolicy: 'auto' } as const
+  const GOOD_JEV = () => jev('coding', { coding: 0.9, general: 0.1 }, { high: 0.9, medium: 0.1 })
+  const okHaiku = { complete: () => says('fast/low') }
+  const breakersOf = (w: ReturnType<typeof world>) => w.stored.filter(x => x.key === 'router.breakers').map(x => x.value as Record<string, { openUntil: number; trips: number; last?: string }>)
+  const logOf = (w: ReturnType<typeof world>) => (w.stored.filter(x => x.key === LOG_KEY).at(-1)?.value ?? []) as RouteLogEntry[]
+
+  test('two failures in a row trip it; then jev is skipped at once and haiku answers', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, { fetch: () => fail(500), ...okHaiku, store: {} })
+    await turn($, 'one', 't1')
+    await turn($, 'two', 't2')
+    expect(jevUrls(w.urls).length).toBe(2)
+    await turn($, 'three', 't3')
+    await turn($, 'four', 't4')
+    // no more calls to jev: the open breaker passes it over
+    expect(jevUrls(w.urls).length).toBe(2)
+    expect(w.completions.length).toBe(4)
+    expect(w.sent.every(s => s.model === DB_HAIKU)).toBe(true)
+    // written once, on the trip; not on each skipped call
+    expect(breakersOf(w).length).toBe(1)
+    expect(breakersOf(w)[0]?.jev).toMatchObject({ trips: 1, openUntil: 1_000 + 60_000, last: 'http' })
+    const log = logOf(w)
+    expect(log.filter(e => e.action === 'breaker-tripped')).toEqual([expect.objectContaining({ loop: 'main', backend: 'jev', reason: 'http' })])
+    expect(log.filter(e => e.backend === 'haiku').map(e => e.skipped)).toEqual([undefined, undefined, ['jev'], ['jev']])
+  })
+
+  test('an open breaker costs no time: a timing-out jev is skipped with the clock standing still', { options: EVERY_AUTO }, async ($, on) => {
+    let w: ReturnType<typeof world>
+    w = world(on, {
+      fetch: async url => {
+        if (url === TAGS) throw new Error('connection refused')
+        await w.clock.sleep(10_000)
+        return GOOD_JEV()
+      },
+      ...okHaiku,
+    })
+    for (const id of ['t1', 't2']) {
+      const started = turn($, id, id)
+      await w.clock.advance(2_500)
+      await started
+    }
+    expect(jevUrls(w.urls).length).toBe(2)
+    const at = w.clock.now()
+    // nothing advances the clock: had jev been called this would wait 2.5s
+    await turn($, 'three', 't3')
+    expect(w.clock.now()).toBe(at)
+    expect(jevUrls(w.urls).length).toBe(2)
+    expect(w.sent.at(-1)).toEqual({ model: DB_HAIKU, effort: 'low' })
+  })
+
+  test('a bad answer never trips it: jev keeps being asked', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, { fetch: () => ok('<html>'), ...okHaiku })
+    for (const id of ['t1', 't2', 't3', 't4']) await turn($, id, id)
+    expect(jevUrls(w.urls).length).toBe(4)
+  })
+
+  test('after the open window one probe goes to jev; its answer closes the breaker', { options: EVERY_AUTO }, async ($, on) => {
+    let isDown = true
+    const w = world(on, { fetch: () => (isDown ? fail(500) : GOOD_JEV()), ...okHaiku, store: {} })
+    await turn($, 'one', 't1')
+    await turn($, 'two', 't2')
+    await w.clock.advance(60_000)
+    isDown = false
+    await turn($, 'three', 't3')
+    expect(jevUrls(w.urls).length).toBe(3)
+    expect(w.sent.at(-1)).toEqual({ model: DB_OPUS, effort: 'high' })
+    expect(breakersOf(w).at(-1)?.jev).toMatchObject({ trips: 0, openUntil: 0 })
+    expect(logOf(w).filter(e => e.action === 'breaker-closed')).toEqual([expect.objectContaining({ backend: 'jev' })])
+    // closed for good: the next call goes to jev with no write
+    await turn($, 'four', 't4')
+    expect(jevUrls(w.urls).length).toBe(4)
+    expect(breakersOf(w).length).toBe(2)
+  })
+
+  test('a failed probe opens it again for twice as long', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, { fetch: () => fail(500), ...okHaiku, store: {} })
+    await turn($, 'one', 't1')
+    await turn($, 'two', 't2')
+    await w.clock.advance(60_000)
+    await turn($, 'three', 't3')
+    expect(jevUrls(w.urls).length).toBe(3)
+    expect(breakersOf(w).at(-1)?.jev).toMatchObject({ trips: 2, openUntil: w.clock.now() + 120_000 })
+    await w.clock.advance(119_000)
+    await turn($, 'four', 't4')
+    expect(jevUrls(w.urls).length).toBe(3)
+  })
+
+  test('half-open: subagents spawned together send one probe, the others go straight to haiku', { options: { ...DB, fallbackPolicy: 'auto' } }, async ($, on) => {
+    let w: ReturnType<typeof world>
+    w = world(on, {
+      fetch: async url => {
+        if (url === TAGS) throw new Error('connection refused')
+        await w.clock.sleep(500)
+        return GOOD_JEV()
+      },
+      ...okHaiku,
+      // left by an earlier session, its window long past
+      store: { 'router.breakers': { jev: { failures: 2, trips: 1, openUntil: 500, probing: false, last: 'timeout' } } },
+    })
+    const all = Promise.all([spawn($, 'first task'), spawn($, 'second task!'), spawn($, 'third task!!')])
+    await w.clock.advance(500)
+    const started = await all
+    expect(jevUrls(w.urls).length).toBe(1)
+    expect(started.map(s => s.model).sort()).toEqual([DB_HAIKU, DB_HAIKU, DB_OPUS].sort())
+    expect(breakersOf(w).at(-1)?.jev).toMatchObject({ openUntil: 0 })
+  })
+
+  test('the stored state is read at the start: still open, jev is skipped from the first prompt', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, {
+      fetch: GOOD_JEV,
+      ...okHaiku,
+      store: { 'router.breakers': { jev: { failures: 2, trips: 1, openUntil: 1_000 + 30_000, probing: false, last: 'timeout' } } },
+    })
+    on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+    await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
+    expect(w.sets.filter(x => x.key === 'routerBreakers').at(-1)?.value).toMatchObject({ jev: { openUntil: 31_000 } })
+    await turn($, 'one', 't1')
+    expect(jevUrls(w.urls)).toEqual([])
+    expect(w.sent).toEqual([{ model: DB_HAIKU, effort: 'low' }])
+  })
+
+  test('a stale stored state (openUntil long past) reads as half-open, never stuck: the first call probes', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, {
+      fetch: GOOD_JEV,
+      ...okHaiku,
+      store: { 'router.breakers': { jev: { failures: 2, trips: 4, openUntil: 10, probing: true, last: 'auth' } } },
+    })
+    await turn($, 'one', 't1')
+    expect(jevUrls(w.urls).length).toBe(1)
+    expect(w.sent).toEqual([{ model: DB_OPUS, effort: 'high' }])
+    expect(breakersOf(w).at(-1)?.jev).toMatchObject({ trips: 0, openUntil: 0 })
+  })
+
+  test('no store: the breaker still works for this process', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, { fetch: () => fail(500), ...okHaiku })
+    for (const id of ['t1', 't2', 't3']) await turn($, id, id)
+    expect(jevUrls(w.urls).length).toBe(2)
+  })
+
+  test('fallbackPolicy ask: asked on the failure that trips it, naming the pause; then never while it stays open', { options: { ...DB, routeMainLoop: 'every-turn' } }, async ($, on) => {
+    const w = world(on, { fetch: () => fail(500), ...okHaiku, ask: () => 'Use haiku this time' })
+    await turn($, 'one', 't1')
+    expect(w.asks.length).toBe(1)
+    expect((w.asks[0] as Asked).question).not.toContain('paused')
+    await turn($, 'two', 't2')
+    expect(w.asks.length).toBe(2)
+    expect((w.asks[1] as Asked).question).toMatch(/jev classifier failed \(HTTP 500 server error.*\) and is paused for 1m\./)
+    for (const id of ['t3', 't4', 't5']) await turn($, id, id)
+    expect(w.asks.length).toBe(2)
+    expect(jevUrls(w.urls).length).toBe(2)
+    expect(w.sent.every(s => s.model === DB_HAIKU)).toBe(true)
+  })
+
+  test('the dialog leaves out a later step whose breaker is open', { options: { ...DB, routeMainLoop: 'every-turn', chain: 'jev,haiku,local' } }, async ($, on) => {
+    let n = 0
+    const w = world(on, {
+      fetch: url => (url === TAGS ? ok('{"models":[]}') : url === OLLAMA ? ollama({ choice: 'fast', probabilities: { fast: 1 }, difficulty: 'low', difficultyProbabilities: { low: 1 } }) : n++ < 99 ? GOOD_JEV() : fail(500)),
+      complete: () => ({ isAnswered: false, reason: 'api-error', status: 503, error: 'overloaded', usage: USAGE }),
+      ask: () => 'Use local this time',
+      store: { 'router.breakers': { haiku: { failures: 2, trips: 1, openUntil: 1_000 + 60_000 } } },
+    })
+    // jev answers: nothing to ask
+    await turn($, 'one', 't1')
+    expect(w.asks).toEqual([])
+    n = 99
+    await turn($, 'two', 't2')
+    // jev failed: haiku's breaker is open, so the dialog offers local only
+    expect((w.asks[0] as Asked).labels).toEqual(['Use local this time', 'Use local for the rest of this session', 'Stay on the current model'])
+    expect(w.completions.length).toBe(0)
+  })
+
+  test('only jev in the chain, its breaker open: classifier-failed, reason breaker-open', { options: { ...EVERY_AUTO, chain: 'jev' } }, async ($, on) => {
+    const w = world(on, { fetch: () => fail(500), store: {} })
+    for (const id of ['t1', 't2', 't3']) await turn($, id, id)
+    const failed = logOf(w).filter(e => e.action === 'classifier-failed')
+    expect(failed.map(e => e.reason)).toEqual([undefined, undefined, 'breaker-open'])
+    expect(formatEntry(failed[2] as RouteLogEntry)).toMatch(/main {2}classifier-failed \(breaker-open\)/)
+  })
+
+  test('log lines: a breaker entry names its step; a decision made past one lists it', () => {
+    const at = 1_700_000_000_000
+    expect(formatEntry({ at, session: 's', loop: 'main', action: 'breaker-tripped', backend: 'jev', reason: 'timeout' })).toBe(`${formatAt(at)} main  jev  breaker-tripped (timeout)`)
+    expect(formatEntry({ at, session: 's', loop: 'spawn', action: 'breaker-closed', backend: 'jev' })).toBe(`${formatAt(at)} spawn  jev  breaker-closed`)
+    expect(
+      formatEntry({ at, session: 's', loop: 'main', action: 'switched', route: 'fast', difficulty: 'low', confidence: 0.9, backend: 'haiku', from: 'claude-opus-5-5', to: 'claude-haiku-5-5', skipped: ['jev'] }),
+    ).toBe(`${formatAt(at)} main  fast/low 0.90 haiku  switched opus 5.5 → haiku 5.5  breaker-open: jev`)
+  })
+
+  test('auth failures pause jev for ten minutes', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, { fetch: () => fail(403), ...okHaiku, store: {} })
+    await turn($, 'one', 't1')
+    await turn($, 'two', 't2')
+    expect(breakersOf(w).at(-1)?.jev).toMatchObject({ openUntil: 1_000 + 600_000, last: 'auth' })
+    await w.clock.advance(300_000)
+    await turn($, 'three', 't3')
+    expect(jevUrls(w.urls).length).toBe(2)
+  })
+
+  test('/route status lists each step\'s breaker; the HUD atom is written on the trip', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, { fetch: () => fail(500), ...okHaiku })
+    let { text } = (await $.command.run(command('status'))) as { text: string }
+    expect(text).toContain('breakers: jev closed · haiku closed · local closed')
+    await turn($, 'one', 't1')
+    ;({ text } = (await $.command.run(command('status'))) as { text: string })
+    expect(text).toContain('breakers: jev closed (1 failure) · haiku closed · local closed')
+    await turn($, 'two', 't2')
+    ;({ text } = (await $.command.run(command('status'))) as { text: string })
+    expect(text).toContain('breakers: jev open · retry 1m (http, trip 1) · haiku closed · local closed')
+    expect(w.sets.filter(x => x.key === 'routerBreakers').at(-1)?.value).toMatchObject({ jev: { trips: 1, openUntil: 61_000 } })
+    await w.clock.advance(60_000)
+    ;({ text } = (await $.command.run(command('status'))) as { text: string })
+    expect(text).toContain('breakers: jev probing (http, trip 1)')
+  })
+})
+
+describe('router: jev retries a 429 or 503 once', () => {
+  const EVERY_AUTO = { ...DB, routeMainLoop: 'every-turn', fallbackPolicy: 'auto' } as const
+  const GOOD_JEV = () => jev('coding', { coding: 0.9, general: 0.1 }, { high: 0.9, medium: 0.1 })
+
+  test('a 503 then an answer: retried a second later, routed by jev, nothing counted', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, { fetch: (_url, n) => (n === 1 ? fail(503) : GOOD_JEV()), complete: () => says('fast/low') })
+    const started = turn($, 'one')
+    await w.clock.settle()
+    expect(jevUrls(w.urls).length).toBe(1)
+    await w.clock.advance(999)
+    expect(jevUrls(w.urls).length).toBe(1)
+    await w.clock.advance(1)
+    await started
+    expect(jevUrls(w.urls).length).toBe(2)
+    expect(w.completions.length).toBe(0)
+    expect(w.sent).toEqual([{ model: DB_OPUS, effort: 'high' }])
+    const { text } = (await $.command.run(command('status'))) as { text: string }
+    expect(text).toContain('breakers: jev closed ·')
+  })
+
+  test('a 429 with Retry-After: 1 waits that second', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, { fetch: (_url, n) => (n === 1 ? { ...fail(429), headers: { 'retry-after': '1' } } : GOOD_JEV()) })
+    const started = turn($, 'one')
+    await w.clock.advance(1_000)
+    await started
+    expect(jevUrls(w.urls).length).toBe(2)
+    expect(w.sent).toEqual([{ model: DB_OPUS, effort: 'high' }])
+  })
+
+  test('a Retry-After past the 2.5s budget: no retry, the failure counts once', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, { fetch: () => ({ ...fail(429), headers: { 'retry-after': '30' } }), complete: () => says('fast/low') })
+    await turn($, 'one')
+    expect(jevUrls(w.urls).length).toBe(1)
+    expect(w.sent).toEqual([{ model: DB_HAIKU, effort: 'low' }])
+  })
+
+  test('a 503 twice: one retry only, and one failure on the breaker', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, { fetch: () => fail(503), complete: () => says('fast/low') })
+    const started = turn($, 'one')
+    await w.clock.advance(1_000)
+    await started
+    expect(jevUrls(w.urls).length).toBe(2)
+    const { text } = (await $.command.run(command('status'))) as { text: string }
+    expect(text).toContain('breakers: jev closed (1 failure)')
+  })
+
+  test('other statuses are not retried', { options: EVERY_AUTO }, async ($, on) => {
+    const w = world(on, { fetch: () => fail(502), complete: () => says('fast/low') })
+    await turn($, 'one')
+    expect(jevUrls(w.urls).length).toBe(1)
+  })
+
+  test('the direct API is retried the same way', async ($, on) => {
+    const w = world(on, { env: { TYPESAFE_API_KEY: API_KEY }, fetch: (_url, n) => (n === 1 ? fail(503) : GOOD_JEV()) })
+    const started = turn($, 'one')
+    await w.clock.advance(1_000)
+    await started
+    expect(jevUrls(w.urls)).toEqual([DIRECT, DIRECT])
   })
 })
 
